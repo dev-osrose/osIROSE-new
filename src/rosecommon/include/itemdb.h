@@ -13,83 +13,85 @@
 // limitations under the License.
 
 /*!
- * \file ItemDB
- * \brief this file contains the \s ItemDatabase class which loads all of the base item data
- *
- * \author Raven
- * \date August 2017
+ * \file itemdb.h
+ * \brief ItemDef, what an item is: the map server reads them from the
+ * converter's srv_data item_db.json (GameData).
  */
 #pragma once
+#include <cstdint>
+#include <string>
 #include <vector>
-#include <unordered_map>
-#include <tuple>
-#include <functional>
 
-#include "singleton.h"
-#include "hash.h"
 #include "dataconsts.h"
 
 namespace RoseCommon
 {
-  /*!
-  * \class ItemDef
-  * \brief Describes an item.
-  * \sa
-  *
-  * \author Raven
-  * \date August 2016
-  */
+  // What an item adds to an ability (the client's AT_* numbers) while worn.
+  struct ItemBonus {
+    uint16_t type = 0;
+    int32_t value = 0;
+  };
 
   struct ItemDef {
-    ItemType type;
-    uint8_t subtype;
-    uint16_t id;
-    uint32_t buy_price;
-    uint32_t sell_price;
-    uint16_t weight;
-    bool is_stackable;
+    ItemType type = ItemType::NONE;
+    uint16_t subtype = 0;  // the client's ITEM_TYPE: 211 one-handed sword, 311 potion...
+    uint16_t id = 0;
+    uint32_t buy_price = 0;
+    uint32_t sell_price = 0;  // the price rate, as the old item_db table had it
+    uint16_t weight = 0;
+    bool is_stackable = false;
 
     /// Damage
-    uint16_t atk;
-    uint16_t def;
-    uint16_t range;
-    uint8_t slots;
-    uint8_t level;
+    uint16_t atk = 0;
+    uint16_t def = 0;
+    uint16_t range = 0;
+    uint8_t slots = 0;
+    uint8_t level = 0;
+
+    uint16_t attack_speed = 0;
+    uint16_t move_speed = 0;
+    uint16_t magic = 0;
+    uint16_t quality = 0;
+    uint16_t resistance = 0;
+    uint16_t motion_type = 0;  // which attack motions a weapon plays
+    std::vector<ItemBonus> bonuses;
+    std::vector<ItemBonus> gem_bonuses;  // what a gem gives the piece it is socketed in
+    std::vector<ItemBonus> requirements;  // the abilities (AT_*) wearing it takes, at least each value
+    uint16_t equipable_jobs = 0;          // its row of the class table (0: anyone)
+
+    // Consumables: the ability (AT_*) one adds to and how much, or what a
+    // potion of state `status_id` gives in all; the ability using one takes;
+    // its kind of cooldown (0: none) and how long, in seconds.
+    uint16_t add_stat_type = 0;
+    int32_t add_stat_value = 0;
+    uint16_t status_id = 0;
+    uint16_t need_stat_type = 0;
+    int32_t need_stat_value = 0;
+    uint8_t cooldown_kind = 0;
+    uint16_t cooldown_s = 0;
+
+    uint16_t durability = 0;  // the table's (dropped equipment's is rolled from it)
+    uint8_t rarity_type = 0;  // 3: a rare option when dropped
+    uint8_t usage = 0;        // ITEM_DONT_SELL (0x01) and other limits
+    uint16_t crafting_id = 0;  // its product row: what it is made of, and taken apart into
+    uint16_t make_number = 0;          // the making skills' power that makes it (0: none)
+    uint16_t skill_level = 0;          // the making skill's level it needs
+    uint16_t crafting_difficulty = 0;
+
+    // Ride parts: the part slot it goes in (0 body to 4 arms), 21 a cart's
+    // or 31 castle gear's, the fuel an engine uses, the health a part gives
+    // the cart, and the class row it needs (0: anyone).
+    uint8_t part_index = 0;
+    uint8_t part_type = 0;
+    uint16_t fuel_use = 0;
+    uint16_t cart_hp = 0;
+    uint16_t required_class = 0;
+    uint16_t ability_type = 0;  // an ability part's kind: 1 a second seat
 
     // Model id
-    uint32_t view_id;
+    uint32_t view_id = 0;
 
     std::string name;
     std::string desc;
-    std::string script;
-
-    ItemDef();
-  };
-
-  /*!
-   * \class ItemDatabase
-   * \brief Base item database manager class.
-   * \sa ItemDef
-   *
-   * \author Raven
-   * \date August 2016
-   */
-  class ItemDatabase : public Singleton<ItemDatabase> {
-    friend Singleton<ItemDatabase>;
-  public:
-    const ItemDef& getItemDef(uint8_t type, uint16_t id) const;
-
-    bool itemExists(uint8_t type, uint16_t id) const;
-
-    void store_lua(std::function<void(uint8_t type, uint16_t id, const std::string& lua)> f) const;
-
-  private:
-    void initialize();
-    ItemDatabase() { initialize(); }
-    virtual ~ItemDatabase() = default;
-
-    using key_t = std::tuple<uint8_t, uint16_t>;
-
-    std::unordered_map<key_t, ItemDef, Core::tuple_hash> _database;
   };
 }

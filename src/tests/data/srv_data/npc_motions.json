@@ -1,0 +1,4 @@
+[{"Id": 2, "Name": "jellybean1", "Animations": [
+  {"Type": "Stop", "Motion": {"File": "x.ZMO", "FrameCount": 33, "FramesPerSecond": 30, "AttackFrames": 0, "Events": []}},
+  {"Type": "Attack", "Motion": {"File": "y.ZMO", "FrameCount": 57, "FramesPerSecond": 30, "AttackFrames": 1, "Events": []}}]},
+ {"Id": 3, "Name": null, "Animations": null}]

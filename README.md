@@ -237,15 +237,22 @@ docker compose exec certbot certbot renew --dry-run
 
 ### Ports
 
-The client-facing ports (`29000`, `29100`, `29200-29300`) are published to the host. The ISC ports
-(`29010`, `29110`) are server-to-server only and are **not** published; services reach each other by
-name on the compose network.
+Clients connect to the node server, the only service with published ports (`29000`, `29100`,
+`29200`); it checks their frames and passes them to login, character and map, which reach each
+other and the node by name on the compose network. The ISC ports (`29010`, `29110`) are
+server-to-server only.
+
+To develop against login, character and map directly, without the node, add the direct override:
+
+```sh
+COMPOSE_FILE=docker-compose.yml:docker/direct/compose.direct.yml docker compose up -d
+```
 
 ## Auto-Recovery (Docker)
 
 Docker marks a container unhealthy but never restarts it, and `depends_on: service_healthy` only
 gates startup — so the stack runs an `autoheal` service that restarts any container labelled
-`autoheal=true` once its health check fails. Login, character and map carry that label.
+`autoheal=true` once its health check fails. Login, character, map and the node carry that label.
 
 ```sh
 docker compose logs -f autoheal      # watch restarts as they happen
@@ -260,6 +267,16 @@ Note the deliberate cascade: character aborts at startup if it cannot reach logi
 map aborts if it cannot reach character. If login stays down, the servers below it will restart in a
 loop until it returns. That is intended — a TLS build cannot serve without those links, so failing
 loudly beats running in a half-dead state.
+
+## Smoke Test (Docker)
+
+`docker/smoke/smoke.sh` builds the images and starts this compose stack with test settings
+(`docker/smoke/compose.smoke.yml`, `smoke.env`, a self-signed certificate, the test fixture's
+`srv_data`). `SmokeBot` then logs in with a token from `LoginServer --make_token`, creates or picks
+a character, enters the map and checks that an emote comes back. The stack and its volumes are
+removed afterwards. It needs Docker Compose 2.24.4 or newer and `jq`; CI runs it as the `smoke`
+job. It only checks that the servers come up and let a client in. The image build runs 4 compile
+jobs (`SMOKE_BUILD_JOBS` to change it).
 
 > **Security note:** autoheal mounts `/var/run/docker.sock`, the same root-equivalent exposure
 > described for certbot above. The same `docker-socket-proxy` hardening applies to both.
@@ -291,15 +308,15 @@ as `trose.exe`. Then, the game can be launched by double clicking this file.
 The server requires a [MySQL](https://mysql.com/) (or [MariaDB](https://mariadb.com/)) database server.
 
 To setup the database, first create a new database (e.g. `osirose`). You will then need to execute the
-`Database/osirose.sql` script to generate the database schema and the `Database/item_db.sql` to
-populate the item database. This can be done using a database tool or from the command line like so:
+`schema/migrations/01-osirose.sql` script to generate the database schema. This can be done using a
+database tool or from the command line like so:
 ```cmd
-  mysql -u<user> -p<password> <database_name> < Database/osirose.sql
-  mysql -u<user> -p<password> <database_name> < Database/item_db.sql
+  mysql -u<user> -p<password> <database_name> < schema/migrations/01-osirose.sql
 ```
 
-**NOTE**: The item table was generated using client v112_112na. If you are using a different client,
-please generate your own table to match the information you need.
+A database made before an update of the server is brought up to date with `schema/migrate.sh`
+(Docker runs it before the servers start); the servers refuse to start until it is. See
+[schema/database.md](schema/database.md).
 
 After setting up the database, two special users need to be created for the login and character
 servers. They can be created by executing the following SQL commands:
@@ -353,6 +370,42 @@ To enable it modify `server.json` to enable `createAccountOnFail`:
       ...
   },
 ```
+
+### Login tokens
+
+Clients that log in with a one-time token (`_otp` on the client's command line) instead of a
+password get it from the login server:
+
+```sh
+  ./LoginServer --make_token admin --token_minutes 10
+```
+
+It prints the token and exits. The token logs in once, within the given minutes (default 10),
+then serves that session's joins to the char and map servers. Making a new one drops the
+account's unused tokens. Only a hash of each token is stored, in `login_tokens`.
+
+## GM Commands
+
+Chat lines starting with `/` are GM commands for accounts whose `accounts.access` reaches the
+command's level (players 1, support 100, GMs 200, admins 300); `/help` lists yours. The built-in
+levels are in `src/map/src/gm/commands.cpp`; `mapServer.gmCommandLevels` in `server.json` changes
+any of them by name, e.g. `[{"command": "/item", "level": 100}, {"command": "/set other", "level": 250}]`.
+A name that is no command is logged as a warning at start.
+
+`/kick`, `/mute`, `/unmute`, `/goto` and `/summon` reach a player on any map: when the player is
+not on the GM's, the map asks the character server, which passes the request (`ISC_GM`) to the
+player's map, and that map answers the GM. A mute lasts across logins (`characters.muted_until`).
+
+## Game Data
+
+The map server reads items from the JSON export of
+[rose_data_converter](https://github.com/dev-osrose/rose_data_converter), made from your own client's
+files. Point `mapServer.dataDir` in `server.json` at the export's `srv_data` folder (default
+`srv_data`, next to the server). The server does not start without its `item_db.json`.
+The character server reads the races' starting stats from the same export's `init_avatar.json`
+(`charServer.dataDir`, default `srv_data`); without it new characters start with 10 in every stat.
+With Docker, set `SRV_DATA_DIR` in `.env` to that folder; it is mounted read-only into the map and
+character containers.
 
 ## Contributing
 

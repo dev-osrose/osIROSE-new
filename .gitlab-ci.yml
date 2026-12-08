@@ -1,0 +1,113 @@
+# GitLab CI for the C++ server: Linux only (Windows stays with
+# GitHub's builder.yml). Every merge request and the default branch.
+#
+# Runner tags ("run untagged" is off, so every job needs tags):
+#   docker   a docker executor, jobs are not privileged
+#   heavy    a runner with 8 CPUs per job
+#   dind     can run a docker:dind service (the smoke job)
+#
+# The runners need the internet (FetchContent clones from GitHub). The
+# database tests run against the MariaDB service below.
+
+stages: [build]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never # the merge request pipeline covers it
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  GET_SOURCES_ATTEMPTS: "3" # GitLab's git fetch fails now and then (HTTP 500)
+  GIT_SUBMODULE_STRATEGY: recursive
+
+default:
+  interruptible: true
+
+# Debug with every test, as GitHub's linux_debug: GCC 15 from Ubuntu 26.04
+# (the Dockerfile's base), TLS on.
+build-linux:
+  stage: build
+  image: ubuntu:26.04
+  tags: [docker, heavy]
+  services:
+    - name: mariadb:11.4
+      alias: db
+  variables:
+    MARIADB_ROOT_PASSWORD: osirose-ci
+    MARIADB_DATABASE: osirose
+    MARIADB_USER: osirose
+    MARIADB_PASSWORD: osirose
+    OSIROSE_TEST_DB_HOST: db
+    DEBIAN_FRONTEND: noninteractive
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo # the packets IDL generator is Rust
+    RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
+  # Caches are local to each runner.
+  cache:
+    key: build-linux
+    paths:
+      - .cargo
+      - .rustup
+      - build/_deps
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends ca-certificates build-essential cmake ninja-build git curl patch
+      libmariadb-dev mariadb-client libreadline-dev libsqlite3-dev libssl-dev libcurl4-openssl-dev zlib1g-dev
+      libncurses-dev python3-pyparsing > /dev/null
+    - export PATH="$CARGO_HOME/bin:$PATH"
+    - command -v cargo || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path
+    - cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF
+      -DBUILD_TESTS=ON -DWITH_GTEST=ON -DENABLE_SSL=ON
+    - cmake --build build -j8
+    # The schema, as docker-compose's MariaDB loads it.
+    - until mariadb -h db -uroot -p"$MARIADB_ROOT_PASSWORD" -e "select 1" > /dev/null 2>&1; do sleep 1; done
+    - mariadb -h db -uroot -p"$MARIADB_ROOT_PASSWORD" osirose < schema/migrations/01-osirose.sql
+    # ctest found no tests for years and still passed: fail on none.
+    - cd build
+    - |
+      test "$(ctest -N | sed -n 's/^Total Tests: //p')" -gt 0
+    - ctest --output-on-failure --output-junit junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: build/junit.xml
+
+# The old schema plus schema/updates must equal a fresh 01-osirose.sql
+# (schema/check-migrations.sh).
+schema-migrations:
+  stage: build
+  image:
+    name: mariadb:11.4
+    entrypoint: [""] # its own would start a server
+  tags: [docker]
+  services:
+    - name: mariadb:11.4
+      alias: db
+  variables:
+    MARIADB_ROOT_PASSWORD: osirose-ci
+    DB_HOST: db
+    DB_ROOT_PASS: osirose-ci
+  script:
+    - until mariadb -h db -uroot -p"$DB_ROOT_PASS" -e "select 1" > /dev/null 2>&1; do sleep 1; done
+    - schema/check-migrations.sh
+
+
+# docker-compose.yml's stack from freshly built images, with the test fixture's
+# srv_data: SmokeBot logs in with a token, enters a map and sends an emote
+# (docker/smoke/smoke.sh).
+smoke:
+  stage: build
+  image: docker:29-cli
+  tags: [docker, dind, heavy]
+  services:
+    - name: docker:29-dind
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - apk add --no-cache jq > /dev/null
+    - timeout 90 sh -c 'until docker info > /dev/null 2>&1; do sleep 2; done'
+    - docker/smoke/smoke.sh

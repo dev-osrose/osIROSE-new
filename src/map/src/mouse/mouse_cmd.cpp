@@ -1,9 +1,12 @@
 #include "mouse/mouse_cmd.h"
+#include "riding/riding.h"
+#include "riding/two_seats.h"
 
 #include "logconsole.h"
 #include "entity_system.h"
 
 #include "srv_mouse_cmd.h"
+#include "systems/movement.h"
 
 #include "components/basic_info.h"
 #include "components/destination.h"
@@ -19,6 +22,9 @@ void Mouse::mouse_cmd(EntitySystem& entitySystem, Entity entity, const CliMouseC
     auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
     logger->trace("Mouse::mouse_cmd");
     logger->trace("entity {}, target {} x {} y {}", entity, packet.get_targetId(), packet.get_x(), packet.get_y());
+    if (!std::isfinite(packet.get_x()) || !std::isfinite(packet.get_y())) return;
+    // A cart run dry goes nowhere, nor does a guest by itself.
+    if (Riding::out_of_fuel(entitySystem.registry(), entity) || Riding::passenger(entitySystem.registry(), entity)) return;
     const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
     const auto& pos = entitySystem.get_component<Component::Position>(entity);
     auto& dest = entitySystem.add_or_replace_component<Component::Destination>(entity);
@@ -32,7 +38,8 @@ void Mouse::mouse_cmd(EntitySystem& entitySystem, Entity entity, const CliMouseC
     dest.dist = std::sqrt(dx * dx + dy * dy);
     
     if (packet.get_targetId()) {
-        Entity t = entitySystem.get_entity_from_id(packet.get_targetId());
+        // Only something in view: its client knows of nothing further off.
+        Entity t = entitySystem.get_entity_in_view(entity, packet.get_targetId());
         if (t != entt::null) {
             auto& target = entitySystem.add_or_replace_component<Component::Target>(entity);
             target.target = t;
@@ -52,8 +59,13 @@ void Mouse::stop_moving(EntitySystem& entitySystem, Entity entity, const CliStop
     auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
     logger->trace("Mouse::stop_moving");
     logger->trace("entity {}, x {} y {} z {}", entity, packet.get_x(), packet.get_y(), packet.get_z());
+    if (!std::isfinite(packet.get_x()) || !std::isfinite(packet.get_y())) return;
 
     entitySystem.remove_component<Component::Destination>(entity);
-
-    entitySystem.update_position(entity, packet.get_x(), packet.get_y());
+    // The client's word for where it stopped, if that is about where the
+    // server has it; otherwise it stays where the server has it. (This used
+    // to take any place: a teleport.)
+    if (Systems::believe_stop(entitySystem.registry(), entity, packet.get_x(), packet.get_y(), Systems::Clock::now())) {
+        entitySystem.update_position(entity, packet.get_x(), packet.get_y());
+    }
 }

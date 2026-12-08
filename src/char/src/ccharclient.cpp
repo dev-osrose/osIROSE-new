@@ -15,7 +15,11 @@
 #include "ccharclient.h"
 #include "ccharisc.h"
 #include "ccharserver.h"
+#include "character_db.h"
 #include "connection.h"
+#include "account_auth.h"
+#include "cli_clan_command.h"
+#include "cli_join_server_token_req.h"
 #include "connectionpool.h"
 #include "config.h"
 #include "dataconsts.h"
@@ -25,6 +29,8 @@
 #include "srv_delete_char_reply.h"
 #include "srv_join_server_reply.h"
 #include "srv_switch_server.h"
+
+#include <random>
 
 using namespace RoseCommon;
 
@@ -68,13 +74,19 @@ CCharClient::CCharClient(CCharServer *server, std::unique_ptr<Core::INetwork> _s
       server_(server) {}
 
 CCharClient::~CCharClient() {
-    server_->unload_user(charId_);
+    if (server_) server_->unload_user(charId_);
 }
 
 bool CCharClient::handlePacket(uint8_t *_buffer) {
   switch (CRosePacket::type(_buffer)) {
-    case ePacketType::PAKCS_JOIN_SERVER_REQ:
-      return joinServerReply(Packet::CliJoinServerReq::create(_buffer));  // Allow client to connect
+    case ePacketType::PAKCS_JOIN_SERVER_REQ: {
+      const auto P = Packet::CliJoinServerReq::create(_buffer);
+      return joinServer(P.get_sessionId(), P.get_password(), false);
+    }
+    case ePacketType::PAKCS_JOIN_SERVER_TOKEN_REQ: {
+      const auto P = Packet::CliJoinServerTokenReq::create(_buffer);
+      return joinServer(P.get_sessionId(), P.get_token(), true);
+    }
     case ePacketType::PAKCS_CHAR_LIST_REQ:
       return sendCharListReply();
     case ePacketType::PAKCS_CREATE_CHAR_REQ:
@@ -83,12 +95,28 @@ bool CCharClient::handlePacket(uint8_t *_buffer) {
       return sendCharDeleteReply(Packet::CliDeleteCharReq::create(_buffer));
     case ePacketType::PAKCS_SELECT_CHAR_REQ:
       return sendCharSelectReply(Packet::CliSelectCharReq::create(_buffer));
+    case ePacketType::PAKCS_CLAN_COMMAND:
+      // A clan is founded through the map, which takes the fee.
+      if (Packet::CliClanCommand::create(_buffer).get_command() == Packet::CliClanCommand::CREATE) return true;
+      [[fallthrough]];
+    case ePacketType::PAKCS_CLAN_CHAT:
+    case ePacketType::PAKCS_CLAN_ICON_SET:
+    case ePacketType::PAKCS_CLAN_ICON_REQ:
+    case ePacketType::PAKCS_CLAN_ICON_TIMESTAMP:
+    case ePacketType::PAKCS_CHATROOM:
+    case ePacketType::PAKCS_CHATROOM_MESSAGE:
+    case ePacketType::PAKCS_MEMO:
+    case ePacketType::PAKCS_MESSENGER:
+    case ePacketType::PAKCS_MESSENGER_CHAT:
+      // Memos and the friends list, on this connection while the character plays.
+      if (loginState_ != eSTATE::LOGGEDIN || charId_ == 0) return true;
+      server_->dispatch_client(charId_, fetchPacket<false>(_buffer));
+      return true;
     case ePacketType::PAKCS_ALIVE:
       if (loginState_ != eSTATE::LOGGEDIN) {
         logger_->warn("Client {} is attempting to execute an action before loggin in.", userId_);
         return true;
       }
-      updateSession();
       [[fallthrough]];
     default:
       CRoseClient::handlePacket(_buffer);
@@ -96,37 +124,39 @@ bool CCharClient::handlePacket(uint8_t *_buffer) {
   return true;
 }
 
-void CCharClient::updateSession() {
-  using namespace std::chrono_literals;
-  static std::chrono::steady_clock::time_point time{};
-  if (Core::Time::GetTickCount() - time < 2min) return;
-  time = Core::Time::GetTickCount();
-  logger_->trace("CCharClient::updateSession()");
-  Core::SessionTable session{};
-  auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-  conn(sqlpp::update(session).set(session.time = std::chrono::system_clock::now()).where(session.userid == userId_));
+void CCharClient::tick() {
+  // At character select the client sends nothing: the session lives as long
+  // as this link, or the LoginServer's sweep drops it after 5 minutes.
+  if (loginState_ != eSTATE::DEFAULT) updateSession();
 }
 
-bool CCharClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
-  logger_->trace("CCharClient::joinServerReply");
+void CCharClient::updateSession() {
+  if (!session_refresh_.due(Core::Time::GetTickCount())) return;
+  logger_->trace("CCharClient::updateSession()");
+  auto conn = Core::connectionPool.getConnection<Core::Osirose>();
+  Core::refresh_session(conn.get(), sessionId_);
+}
+
+bool CCharClient::joinServer(uint32_t sessionID, const std::string& secret, bool token) {
+  logger_->trace("CCharClient::joinServer");
 
   if (loginState_ != eSTATE::DEFAULT) {
     logger_->warn("Client {} is attempting to login when already logged in.", get_id());
     return true;
   }
 
-  uint32_t sessionID = P.get_sessionId();
-  std::string password = Core::escapeData(P.get_password());
-
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-  Core::AccountTable accounts{};
   Core::SessionTable sessions{};
   try {
+    const bool authorised = token ? Core::session_token_ok(conn.get(), sessionID, secret)
+                                  : Core::session_password_ok(conn.get(), sessionID, secret);
+    if (!authorised) {
+      logger_->debug("Client {} failed the session check.", get_id());
+      send(Packet::SrvJoinServerReply::create(Packet::SrvJoinServerReply::INVALID_PASSWORD, 0));
+      return true;
+    }
     const auto res = conn(
-        sqlpp::select(sessions.userid, sessions.channelid)
-            .from(sessions.join(accounts).on(sessions.userid == accounts.id))
-            .where(sessions.id == sessionID and accounts.password == sqlpp::verbatim<sqlpp::text>(fmt::format(
-                                                                         "SHA2(CONCAT('{}', salt), 256)", password))));
+        sqlpp::select(sessions.userid, sessions.channelid).from(sessions).where(sessions.id == sessionID));
     if (!res.empty()) {
       loginState_ = eSTATE::LOGGEDIN;
       const auto &row = res.front();
@@ -161,6 +191,14 @@ bool CCharClient::sendCharListReply() {
 
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::CharacterTable table{};
+
+  // Those whose delete time has passed go for good first (the original's
+  // ws_CharDELETE at the character list).
+  try {
+    for (const auto id : CharacterDb::purge_due(conn.get(), userId_)) logger_->info("Character {} deleted for good", id);
+  } catch (const sqlpp::exception& e) {
+    logger_->error("Purging deleted characters failed: {}", e.what());
+  }
 
   auto packet = Packet::SrvCharListReply::create();
 
@@ -204,15 +242,28 @@ bool CCharClient::sendCharCreateReply(RoseCommon::Packet::CliCreateCharReq&& P) 
     logger_->warn("Client {} is attempting to get the create a char before logging in.", get_id());
     return true;
   }
-  std::string query = fmt::format("CALL create_char('{}', {}, {}, {}, {}, {});", Core::escapeData(P.get_name().c_str()),
-                                  userId_, P.get_race(), P.get_face(), P.get_hair(), P.get_stone());
-
+  // Only what the create screen offers, under a name that shows as what it is.
+  if (!CharacterDb::valid_name(P.get_name()) ||
+      !CharacterDb::valid_looks(P.get_race(), P.get_face(), P.get_hair(), P.get_stone())) {
+    send(Packet::SrvCreateCharReply::create(Packet::SrvCreateCharReply::INVALID_VALUE));
+    return true;
+  }
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   auto res = Packet::SrvCreateCharReply::OK;
   try {
-    conn(query);
-  } catch (sqlpp::exception &) {
-    res = Packet::SrvCreateCharReply::NAME_TAKEN;
+    // The Start Point picked on the create screen.
+    const auto start = CharacterDb::beginner_spot(P.get_zone(), [](uint32_t n) {
+      static thread_local std::mt19937 gen{std::random_device{}()};
+      return std::uniform_int_distribution<uint32_t>{0, n - 1}(gen);
+    });
+    if (!CharacterDb::create(conn.get(), userId_, P.get_name(), P.get_race(), P.get_face(), P.get_hair(),
+                             P.get_stone(), CharacterDb::starting_stats(server_->starting_stats(), P.get_race()),
+                             start)) {
+      res = Packet::SrvCreateCharReply::NAME_TAKEN;
+    }
+  } catch (const sqlpp::exception& e) {
+    logger_->error("Creating a character failed: {}", e.what());
+    res = Packet::SrvCreateCharReply::FAILED;
   }
 
   auto packet = Packet::SrvCreateCharReply::create(res);
@@ -220,6 +271,11 @@ bool CCharClient::sendCharCreateReply(RoseCommon::Packet::CliCreateCharReq&& P) 
 
   return true;
 }
+
+namespace {
+// The delete reply's time for a character that may not be deleted.
+constexpr uint32_t refused_delete = 0xffffffff;
+}  // namespace
 
 bool CCharClient::sendCharDeleteReply(RoseCommon::Packet::CliDeleteCharReq&& P) {
   logger_->trace("CCharClient::sendCharDeleteReply");
@@ -232,28 +288,25 @@ bool CCharClient::sendCharDeleteReply(RoseCommon::Packet::CliDeleteCharReq&& P) 
   //TODO: change this to be variable
   if (P.get_charId() > 6) return false;
 
-  uint8_t delete_type = (uint8_t)P.get_isDelete();
   uint32_t time = 0;
 
   if (P.get_isDelete()) {
-    //TODO: if the character is a guild leader, time = -1 and don't delete character
-    // we need to delete the char
     Core::Config& config = Core::Config::getInstance();
     if(config.charServer().instantCharDelete == false) {
       //TODO: allow the server owner to set the time. This will also require the ability to change the time in sql
       time = 60*60*24; // The default is one day from now
     } else {
       time = 0;
-      delete_type = 2;
     }
   }
-  
-  std::string query = fmt::format("CALL delete_character({}, '{}', {});", userId_, Core::escapeData(P.get_name().c_str()), delete_type);
 
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-  conn(query);
+  // A clan's master is refused, with the original's time of 0xffffffff.
+  if (!CharacterDb::set_delete_time(conn.get(), userId_, P.get_name(),
+                                    P.get_isDelete() ? std::optional{std::chrono::seconds{time}} : std::nullopt)) {
+    time = refused_delete;
+  }
 
-  // if time == -1, delete failed
   auto packet = Packet::SrvDeleteCharReply::create(time, P.get_name());
   send(packet);
   return true;
@@ -278,8 +331,8 @@ bool CCharClient::sendCharSelectReply(RoseCommon::Packet::CliSelectCharReq&& P) 
     return true;
   }
 
-  uint8_t selected_id = P.get_charId();
-  if (selected_id > characterRealId_.size()) {
+  const auto selected = CharacterDb::in_slot(characterRealId_, P.get_charId());
+  if (!selected) {
     logger_->warn("Client {} is attempting to select a invalid character.", get_id());
     return false;
   }
@@ -290,19 +343,17 @@ bool CCharClient::sendCharSelectReply(RoseCommon::Packet::CliSelectCharReq&& P) 
   
   //loginState_ = eSTATE::TRANSFERING;
 
-  std::string query =
-      fmt::format("CALL update_session_with_character({}, '{}');", sessionId_, characterRealId_[selected_id]);
-
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-  conn(query);
+  const Core::SessionTable sessions{};
+  conn(sqlpp::update(sessions).set(sessions.charid = *selected).where(sessions.id == sessionId_));
 
   Core::CharacterTable table{};
-  auto charRes = conn(sqlpp::select(table.map).from(table).where(table.id == characterRealId_[selected_id]));
+  auto charRes = conn(sqlpp::select(table.map).from(table).where(table.id == *selected));
   uint16_t map_id = charRes.front().map;
 
-  server_->load_user(weak_from_this(), characterRealId_[selected_id]);
+  server_->load_user(weak_from_this(), *selected);
 
-  charId_ = characterRealId_[selected_id];
+  charId_ = *selected;
 
   std::lock_guard<std::mutex> lock(server_->GetISCListMutex());
   for (auto &server : server_->GetISCList()) {

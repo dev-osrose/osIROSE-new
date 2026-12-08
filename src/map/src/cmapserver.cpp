@@ -24,7 +24,7 @@
 
 using namespace RoseCommon;
 
-CMapServer::CMapServer(bool _isc, int16_t mapidx, CMapServer *server, CMapISC *client)
+CMapServer::CMapServer(bool _isc, int16_t mapidx, CMapServer *server, CMapISC *client, std::shared_ptr<const GameData> data)
     : CRoseServer(_isc),
       map_idx_(mapidx),
       client_count_(0),
@@ -34,7 +34,9 @@ CMapServer::CMapServer(bool _isc, int16_t mapidx, CMapServer *server, CMapISC *c
   if (mapidx >= 0) {
     // We are a worker thread/process
     // We need to connect to the master thread/process to get data to handle
-    entitySystem = std::make_shared<EntitySystem>(map_idx_, this);
+    entitySystem = std::make_shared<EntitySystem>(map_idx_, this, std::move(data),
+                                                  Core::Config::getInstance().mapServer().luaScript);
+    entitySystem->load_npc_vars();
   } else {
     // We are a master/node process
     // We accept player connections and redirect their packet data to the

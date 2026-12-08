@@ -1,5 +1,7 @@
 #include "cnetwork_asio.h"
 #include "map_manager.h"
+#include "gm/commands.h"
+#include "game_data.h"
 #include "platform_defines.h"
 #include "config.h"
 #include "epackettype.h"
@@ -29,8 +31,18 @@ MapManager::MapManager(std::vector<uint16_t> maps):
     if (!isc_client_.connect_and_wait())
         throw std::runtime_error("Could not establish the ISC connection to the char server");
 
+    // Read once; every map shares it read-only.
+    const auto data = std::make_shared<const GameData>(load_game_data(config.mapServer().dataDir));
+    if (auto log = Core::CLog::GetLogger(Core::log_type::GENERAL).lock()) {
+        log->info("Game data: {} items from {}", data->items.size(), config.mapServer().dataDir);
+    }
+    for (const auto& name : Gm::Levels{}.set(config.mapServer().gmCommandLevels)) {
+        if (auto log = Core::CLog::GetLogger(Core::log_type::GENERAL).lock()) {
+            log->warn("mapServer.gmCommandLevels: no GM command {}", name);
+        }
+    }
     for (uint16_t id : maps) {
-        auto map = std::make_unique<CMapServer>(false, id, &isc_server_, &isc_client_);
+        auto map = std::make_unique<CMapServer>(false, id, &isc_server_, &isc_client_, data);
         map->init(config.serverData().listenIp, config.mapServer().clientPort + id);
         if (!RoseCommon::ApplySslServerConfig(*map, config, "map client"))
             throw std::runtime_error("Could not configure TLS for a map listener");

@@ -15,14 +15,72 @@ SET( SOURCES_HEADER
   include/cmapclient.h
   include/cmapisc.h
   include/id_manager.h
+  include/game_data.h
+  include/ai_data.h
+  include/pk.h
+  include/world_clock.h
+  include/teams.h
+  include/walk_data.h
+  include/components/brain.h
+  include/components/call_in.h
+  include/components/caller.h
+  include/components/gift.h
+  include/components/summons.h
+  include/components/death_penalty.h
+  include/components/bank.h
+  include/components/field_item.h
+  include/components/pace.h
+  include/components/potions.h
+  include/systems/ai.h
+  include/systems/call_in.h
+  include/outbox.h
+  include/systems/emotes.h
+  include/systems/movement.h
+  include/map/clan.h
+  include/map/party.h
+  include/map/trade.h
+  include/map/trade_exchange.h
+  include/map/party_exp.h
+  include/map/party_loot.h
+  include/chat/muted.h
+  include/client_packets.h
+  include/components/stop_allowance.h
   include/map_manager.h
   include/entity_system.h
+  include/hotbar.h
+  include/quests/abilities.h
+  include/quests/clan.h
+  include/quests/conditions.h
+  include/quests/engine.h
+  include/quests/give_items.h
+  include/quests/fields.h
+  include/quests/quest_db.h
+  include/quests/quest_log.h
+  include/quests/requests.h
+  include/quests/resets.h
+  include/quests/objects.h
+  include/quests/rewards.h
+  include/quests/timers.h
+  include/quests/vars.h
+  include/quests/world.h
   include/nearby.h
-  include/gm_commands.h
   include/chat/normal_chat.h
+  include/chat/allied_chat.h
   include/chat/shout_chat.h
   include/chat/whisper_chat.h
+  include/combat/battle_stats.h
   include/combat/combat.h
+  include/combat/damage.h
+  include/combat/death.h
+  include/gm/commands.h
+  include/components/invincible.h
+  include/components/gm_asks.h
+  include/components/muted.h
+  include/combat/experience.h
+  include/combat/revive.h
+  include/combat/speed.h
+  include/combat/swing.h
+  include/combat/weight.h
   include/combat/player.h
   include/map/change_map.h
   include/mouse/mouse_cmd.h
@@ -33,13 +91,17 @@ SET( SOURCES_HEADER
   include/lua_storage.h
   include/components/spawner.h
   include/components/basic_info.h
+  include/components/battle_stats.h
   include/components/combat.h
+  include/components/revive_point.h
+  include/components/swing.h
   include/components/computed_values.h
   include/components/destination.h
   include/components/faction.h
   include/components/character_graphics.h
   include/components/guild.h
   include/components/hotbar.h
+  include/components/quests.h
   include/components/inventory.h
   include/components/item.h
   include/components/level.h
@@ -49,8 +111,10 @@ SET( SOURCES_HEADER
   include/components/mob.h
   include/components/npc.h
   include/components/owner.h
-  include/components/pat.h
+  include/components/on_cart.h
+  include/components/two_seats.h
   include/components/position.h
+  include/components/skill_times.h
   include/components/skills.h
   include/components/stamina.h
   include/components/stats.h
@@ -58,10 +122,55 @@ SET( SOURCES_HEADER
   include/components/target.h
   include/components/warpgate.h
   include/components/wishlist.h
+  include/items/ammo.h
+  include/skills/skill_row.h
+  include/skills/skillset.h
+  include/skills/learning.h
+  include/skills/skills_db.h
+  include/skills/passives.h
+  include/skills/effects.h
+  include/skills/state_system.h
+  include/skills/skill_effect.h
+  include/skills/casting.h
+  include/skills/cast_self.h
+  include/skills/filter.h
+  include/skills/area.h
+  include/skills/cast_position.h
+  include/skills/cast_target.h
+  include/skills/monster_cast.h
+  include/skills/resurrect.h
+  include/skills/scrolls.h
+  include/skills/summon.h
+  include/skills/summon_life.h
+  include/skills/skill_hit.h
+  include/skills/control.h
+  include/skills/cooldowns.h
+  include/components/casting.h
+  include/components/states.h
+  include/components/passives.h
+  include/items/bag.h
+  include/items/bank.h
+  include/items/bank_db.h
+  include/items/wishlist_db.h
+  include/items/bank_password.h
+  include/items/consumables.h
+  include/items/craft.h
+  include/items/craft_formulas.h
+  include/items/make.h
+  include/items/make_formulas.h
+  include/riding/ride.h
+  include/riding/riding.h
+  include/riding/two_seats.h
+  include/items/drops.h
+  include/items/economy.h
   include/items/inventory.h
+  include/items/loot.h
+  include/items/repair.h
+  include/items/shop_wire.h
+  include/items/shops.h
+  include/items/store.h
+  include/items/wearing.h
   include/utils/name_to_session.h
-  include/utils/getters.h
-  include/utils/calculation.h
   include/utils/transfer_to_char_server.h
   include/utils/transfer_to_char.h
   )
@@ -72,14 +181,79 @@ SET( SOURCES_MAIN
   src/cmapclient.cpp
   src/cmapisc.cpp
   src/id_manager.cpp
+  src/game_data.cpp
+  src/ai_data.cpp
+  src/pk.cpp
+  src/world_clock.cpp
+  src/teams.cpp
+  src/walk_data.cpp
+  src/systems/ai/actions.cpp
+  src/systems/ai/attacks.cpp
+  src/systems/ai/chase.cpp
+  src/systems/ai/conditions.cpp
+  src/systems/ai/driver.cpp
+  src/systems/ai/moves.cpp
+  src/systems/ai/rules.h
+  src/systems/call_in.cpp
+  src/systems/emotes.cpp
+  src/systems/movement.cpp
+  src/map/clan.cpp
+  src/map/party.cpp
+  src/map/trade.cpp
+  src/map/trade_exchange.cpp
+  src/map/party_exp.cpp
+  src/map/party_loot.cpp
+  src/chat/muted.cpp
   src/map_manager.cpp
   src/entity_system.cpp
+  src/hotbar.cpp
+  src/quests/abilities.cpp
+  src/quests/check.cpp
+  src/quests/clan.cpp
+  src/quests/conditions.cpp
+  src/quests/give.cpp
+  src/quests/give_items.cpp
+  src/quests/quest_db.cpp
+  src/quests/quest_log.cpp
+  src/quests/requests.cpp
+  src/quests/resets.cpp
+  src/quests/objects.cpp
+  src/quests/rewards.cpp
+  src/quests/timers.cpp
+  src/quests/run.cpp
+  src/quests/vars.cpp
+  src/quests/world.cpp
   src/nearby.cpp
-  src/gm_commands.cpp
   src/chat/normal_chat.cpp
+  src/chat/allied_chat.cpp
   src/chat/shout_chat.cpp
   src/chat/whisper_chat.cpp
+  src/combat/battle_stats.cpp
+  src/combat/cart_stats.cpp
   src/combat/combat.cpp
+  src/combat/damage.cpp
+  src/combat/death.cpp
+  src/gm/call.h
+  src/gm/commands.cpp
+  src/gm/table.cpp
+  src/gm/across.cpp
+  src/gm/moderation.cpp
+  src/gm/abilities.cpp
+  src/gm/announce.cpp
+  src/gm/items.cpp
+  src/gm/life.cpp
+  src/gm/monsters.cpp
+  src/gm/progress.cpp
+  src/gm/skills.cpp
+  src/gm/targets.cpp
+  src/gm/travel.cpp
+  src/combat/experience.cpp
+  src/combat/revive.cpp
+  src/combat/gear.cpp
+  src/combat/gear.h
+  src/combat/speed.cpp
+  src/combat/swing.cpp
+  src/combat/weight.cpp
   src/combat/player.cpp
   src/map/change_map.cpp
   src/mouse/mouse_cmd.cpp
@@ -87,10 +261,57 @@ SET( SOURCES_MAIN
   src/lua_item.cpp
   src/lua_loader.cpp
   src/lua_storage.cpp
+  src/items/ammo.cpp
+  src/skills/skill_row.cpp
+  src/skills/skillset.cpp
+  src/skills/learning.cpp
+  src/skills/skills_db.cpp
+  src/skills/passives.cpp
+  src/skills/effects.cpp
+  src/skills/state_system.cpp
+  src/skills/skill_effect.cpp
+  src/skills/casting.cpp
+  src/skills/cast_self.cpp
+  src/skills/filter.cpp
+  src/skills/area.cpp
+  src/skills/cast_position.cpp
+  src/skills/cast_target.cpp
+  src/skills/monster_cast.cpp
+  src/skills/resurrect.cpp
+  src/skills/scrolls.cpp
+  src/skills/summon.cpp
+  src/skills/summon_life.cpp
+  src/skills/skill_hit.cpp
+  src/skills/control.cpp
+  src/skills/cooldowns.cpp
+  src/items/bag.cpp
+  src/items/bank.cpp
+  src/items/bank_db.cpp
+  src/items/wishlist_db.cpp
+  src/items/bank_password.cpp
+  src/items/consumables.cpp
+  src/items/craft.cpp
+  src/items/craft_common.h
+  src/items/craft_formulas.cpp
+  src/items/disassemble.cpp
+  src/items/drops.cpp
+  src/items/economy.cpp
+  src/items/equip.cpp
+  src/items/potions.cpp
   src/items/inventory.cpp
+  src/items/loot.cpp
+  src/items/make.cpp
+  src/items/make_formulas.cpp
+  src/riding/ride.cpp
+  src/riding/riding.cpp
+  src/riding/two_seats.cpp
+  src/items/refine.cpp
+  src/items/repair.cpp
+  src/items/shop_deals.cpp
+  src/items/shops.cpp
+  src/items/store.cpp
+  src/items/wearing.cpp
   src/utils/name_to_session.cpp
-  src/utils/calculation.cpp
-  src/utils/getters.cpp
 )
 
 add_executable(${PROJECT} ${SOURCES_MAIN} ${SOURCES_HEADER})
@@ -98,6 +319,9 @@ add_executable(${PROJECT} ${SOURCES_MAIN} ${SOURCES_HEADER})
 target_include_directories(${PROJECT} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 
 target_link_libraries(${PROJECT} PUBLIC CURL::libcurl)
+# Argon2id for bank passwords: OpenSSL 3.2 or later.
+find_package(OpenSSL 3.2 REQUIRED COMPONENTS Crypto)
+target_link_libraries(${PROJECT} PUBLIC OpenSSL::Crypto)
 if(NOT LUA_FOUND)
   add_dependencies(${PROJECT} lua::lua)
 endif()

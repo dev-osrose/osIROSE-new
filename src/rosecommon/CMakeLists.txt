@@ -18,7 +18,6 @@ SET(SOURCES_BASE
   src/croseserver.cpp
   src/croseclient.cpp
   src/croseisc.cpp
-  src/itemdb.cpp
 )
 
 add_library(${PROJECT} STATIC ${SOURCES_BASE} ${SOURCES_HEADER})

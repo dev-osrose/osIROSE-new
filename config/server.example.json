@@ -38,6 +38,7 @@
 		"iscPort":           29110,
 		"instantCharDelete": true,
 		"accessLevel":       1,
+		"dataDir":           "srv_data",
 		"logLevel":          2
 	},
 	"mapServer":   {
@@ -86,12 +87,29 @@
 			63
 		],
 		"luaScript":    "scripts/root.lua",
+		"dataDir":      "srv_data",
+		"gmCommandLevels": [
+			{"command": "/item", "level": 200},
+			{"command": "/regen", "level": 300}
+		],
 		"logLevel":     1
 	},
 	"nodeServer":  {
 		"loginIp":   "login",
 		"loginPort": 29000,
-		"logLevel":  2
+		"logLevel":  2,
+		"maxConnections":           4096,
+		"maxConnectionsPerAddress": 32,
+		"packetsPerSecond":         100,
+		"packetBurst":              200,
+		"floodKickSeconds":         20,
+		"floodWindowSeconds":       30,
+		"loginTimeoutSeconds":      30,
+		"charSelectPerSecond":      1,
+		"charSelectBurst":          5,
+		"sendTimeoutSeconds":       60,
+		"maxPlayers":               0,
+		"playerGraceSeconds":       30
 	},
 	"ssl":         {
 		"certificateChainFile":    "/certs/fullchain.pem",

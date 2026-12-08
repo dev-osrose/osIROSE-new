@@ -2,7 +2,6 @@
 
 #include <memory>
 #include <string>
-#include "party.h"
 #include "isc_client_status.h"
 
 class CCharClient;
@@ -56,16 +55,11 @@ class User {
 
   const std::string& get_name() const noexcept { return name; }
   
-  std::shared_ptr<Party> get_party() const noexcept { return party; }
-  void set_party(std::shared_ptr<Party> party) noexcept {
-    this->requested_party.reset();
-    this->party = party;
-  }
-  void set_requested_party(std::shared_ptr<Party> party) noexcept {
-    this->requested_party = party;
-    this->party.reset();
-  }
-  std::shared_ptr<Party> get_requested_party() const noexcept { return requested_party; }
+  int16_t get_job() const noexcept { return job; }
+  void set_job(int16_t job) noexcept { this->job = job; }
+
+  uint16_t get_level() const noexcept { return level; }
+  void set_level(uint16_t level) noexcept { this->level = level; }
   
   uint16_t get_entityId() const noexcept { return entityId; }
   void set_entityId(uint16_t entityId) { this->entityId = entityId; }
@@ -77,8 +71,8 @@ class User {
     uint16_t mapId;
     uint16_t entityId = 0;
     Status status = Status::CONNECTING;
-    std::shared_ptr<Party> requested_party;
-    std::shared_ptr<Party> party;
+    uint16_t level = 1;
+    int16_t job = 0;
     // std::shared_ptr<Guild>
     // std::vector<Chatroom>
     // whatever else

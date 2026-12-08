@@ -73,12 +73,14 @@ CRoseServer::CRoseServer(bool _iscServer) : CRoseSocket(std::make_unique<Core::C
               Core::Time::GetTickCount();
           auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
                            update - client->get_update_time());
-          if (dt > std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::minutes(5)) && client->is_active() == true)  // wait some time before time out
+          if (dt > std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::minutes(5)) && client->is_active() == true &&
+              client->idle_timeout_applies())  // wait some time before time out
           {
             logger_->info("{} {} timed out.", peer_kind, client->get_id());
             client->shutdown();
             // Do not delete them now. Do it next time.
           }
+          if (client->is_active()) client->tick();
         }
       (*mutex_ptr).unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(250));

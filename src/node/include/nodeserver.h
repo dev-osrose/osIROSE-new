@@ -16,10 +16,12 @@
 #define _NODESERVER_H_
 
 #include "croseserver.h"
+#include "node_gate.h"
 
 class NodeServer : public RoseCommon::CRoseServer {
  public:
-   NodeServer(bool _isc = false);
+  // `gate`: shared by the node's listeners, outliving them.
+  explicit NodeServer(NodeGate& gate);
   virtual ~NodeServer();
 
   // This will give you the count of the clients in the list
@@ -30,6 +32,7 @@ class NodeServer : public RoseCommon::CRoseServer {
 
  protected:
   virtual void OnAccepted(std::unique_ptr<Core::INetwork> _sock);
+  NodeGate& gate_;
   uint32_t client_count_;
   uint32_t server_count_;
 };

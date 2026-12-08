@@ -272,44 +272,17 @@ int main(int argc, char* argv[]) {
       config.serverData().externalIp = ip_addr;
     }
 
-    auto db_config = std::make_shared<sqlpp::sqlite3::connection_config>();
-    db_config->path_to_database = ":memory:";
-    db_config->flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-
-    if(config.nodeServer().logLevel <= spdlog::level::level_enum::debug)
-      db_config->debug = sqlpp::debug_logger{{sqlpp::log_category::all},
-          [](sqlpp::log_category, const std::string& message) {
-            if(auto log = Core::CLog::GetLogger(Core::log_type::GENERAL).lock())
-              log->debug(message);
-          }};
-
-    connectionPoolMem.addConnector<NodeDB>([db_config]() { return std::make_unique<sqlpp::sqlite3::connection>(db_config); });
-    {
-      auto conn = connectionPoolMem.getConnection<NodeDB>();
-      NodeSessionsTable table{};
-      conn(std::string{R"(CREATE TABLE sessions (
-  		  id int(10) NOT NULL,
-  		  name varchar(64) DEFAULT NULL,
-        state int(2) NOT NULL DEFAULT 0,
-        charip varchar(20) DEFAULT NULL,
-        charport int(20) DEFAULT NULL,
-        worldip varchar(20) DEFAULT NULL,
-        worldport int(20) DEFAULT NULL,
-        PRIMARY KEY (`id`)
-  		))"});
-
-  		// Clear the table everything
-  		conn(sqlpp::delete_from(table));
-    }
+    NodeSessions::open_in_memory(config.nodeServer().logLevel <= spdlog::level::level_enum::debug);
 
     // The servers live in their own scope so they are destroyed *before*
     // DeleteInstance() below. They hold a raw pointer to the thread pool and
     // were constructed against the io_context it owns, so destroying them after
     // the pool is a use-after-free in ~CNetwork_Asio.
     {
-      NodeServer loginServer;
-      NodeServer charServer;
-      NodeServer mapServer;
+      NodeGate gate;
+      NodeServer loginServer(gate);
+      NodeServer charServer(gate);
+      NodeServer mapServer(gate);
 
       loginServer.init(config.serverData().listenIp, config.loginServer().clientPort);
       if (!RoseCommon::ApplySslServerConfig(loginServer, config, "node login")) return 1;

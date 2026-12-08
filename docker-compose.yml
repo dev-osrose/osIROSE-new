@@ -16,10 +16,30 @@ services:
     ports:
       - "${MYSQL_PORT}:3306"
     healthcheck:
-      test: ["CMD", "mariadb-admin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      # Healthy only once the real server takes network connections: on the
+      # first start the image runs the schema on a socket-only server first.
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Brings an existing database up to the schema this build needs (a new one,
+  # made from schema/migrations, is already current); the servers wait for it.
+  migrate:
+    image: mariadb:11.4
+    container_name: osirose-migrate
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      DB_HOST: mariadb
+      DB_USER: ${MYSQL_USER}
+      DB_PASS: ${MYSQL_PASSWORD}
+      DB_NAME: ${MYSQL_DATABASE}
+    volumes:
+      - ./schema:/schema:ro
+    entrypoint: ["/schema/migrate.sh"]
+    restart: "no"
 
   # Docker marks a container unhealthy but never restarts it on its own, and
   # depends_on: service_healthy only gates startup. Without this, the health
@@ -81,6 +101,8 @@ services:
     depends_on:
       mariadb:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       certbot:
         condition: service_healthy
     env_file:
@@ -88,10 +110,9 @@ services:
     volumes:
       - ./config/server.json:/app/bin/server.json:ro
       - certs:/certs:ro
-    ports:
-      - "${LOGIN_PORT}:29000"
     expose:
-      # ISC, server-to-server only - reachable by name on the compose network.
+      # Clients come through the node; ISC is server-to-server only.
+      - "29000"
       - "29010"
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:30000/health" ]
@@ -111,6 +132,8 @@ services:
     depends_on:
       mariadb:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       login:
         condition: service_healthy
       certbot:
@@ -119,11 +142,13 @@ services:
       - .env
     volumes:
       - ./config/server.json:/app/bin/server.json:ro
+      - ${SRV_DATA_DIR:?set SRV_DATA_DIR in .env to the rose_data_converter srv_data export}:/app/bin/srv_data:ro
       - certs:/certs:ro
-    ports:
-      - "${CHARACTER_PORT}:29100"
+    # The address the login gives the node for this server.
+    command: ["/app/bin/CharServer", "--external_ip", "character"]
     expose:
-      # ISC, server-to-server only - reachable by name on the compose network.
+      # Clients come through the node; ISC is server-to-server only.
+      - "29100"
       - "29110"
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:30100/health" ]
@@ -143,14 +168,19 @@ services:
     depends_on:
       mariadb:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       character:
         condition: service_healthy
       certbot:
         condition: service_healthy
     env_file:
       - .env
-    ports:
-      - "${MAP_START_PORT}-${MAP_END_PORT}:${MAP_START_PORT}-${MAP_END_PORT}"
+    # The address the character server gives the node for this server.
+    command: ["/app/bin/MapServer", "--external_ip", "map"]
+    expose:
+      # Clients come through the node.
+      - "29200"
     healthcheck:
       test: [ "CMD", "curl", "-f", "http://localhost:30200/health" ]
       interval: 5s
@@ -159,7 +189,45 @@ services:
     volumes:
       - ./config/server.json:/app/bin/server.json:ro
       - ./scripts:/app/bin/scripts:ro
+      - ${SRV_DATA_DIR:?set SRV_DATA_DIR in .env to the rose_data_converter srv_data export}:/app/bin/srv_data:ro
       - certs:/certs:ro
+    restart: unless-stopped
+
+  # The one way in for clients: it checks their frames and passes them to
+  # login, character and map, which publish no ports. To reach those
+  # directly while developing, add docker/direct/compose.direct.yml.
+  node:
+    build:
+      context: .
+      target: node
+    container_name: osirose-node
+    labels:
+      # Restarted by the autoheal service when its health check starts failing.
+      autoheal: "true"
+    depends_on:
+      login:
+        condition: service_healthy
+      character:
+        condition: service_healthy
+      map:
+        condition: service_healthy
+      certbot:
+        condition: service_healthy
+    env_file:
+      - .env
+    command: ["/app/bin/NodeServer", "--login_ip", "login"]
+    volumes:
+      - ./config/server.json:/app/bin/server.json:ro
+      - certs:/certs:ro
+    ports:
+      - "${LOGIN_PORT}:29000"
+      - "${CHARACTER_PORT}:29100"
+      - "${MAP_START_PORT}:29200"
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:30000/health" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
 volumes:

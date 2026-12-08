@@ -5,9 +5,9 @@
 
 LuaLoader::LuaLoader(EntitySystem& entitySystem, uint16_t map_id, const std::string& path)
     : entitySystem(entitySystem), logger(Core::CLog::GetLogger(Core::log_type::SCRIPTLOADER).lock()), map_id(map_id) {
-    size_t pos = path.find_last_of('/');
-    throw_assert(pos != std::string::npos, "Error, default path '" << path << "' is not valid");
-    std::string base = path.substr(0, pos + 1);
+    // Included files are relative to the root script's folder.
+    const size_t pos = path.find_last_of('/');
+    std::string base = pos == std::string::npos ? "" : path.substr(0, pos + 1);
     // check if needed: state.open_libraries();
     state.set_function("include", [this, base](std::string path) {
         load_file(base + path);

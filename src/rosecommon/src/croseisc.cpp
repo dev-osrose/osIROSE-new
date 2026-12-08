@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include "croseisc.h"
+#include "cnetwork_asio.h"
 #include "epackettype.h"
+#include "network_thread_pool.h"
 
 namespace RoseCommon {
 
@@ -34,6 +36,7 @@ CRoseISC::~CRoseISC() {}
 void CRoseISC::onConnected() {
   // Fired once the transport is up - after the TLS handshake in a TLS build.
   connected_.store(true, std::memory_order_release);
+  reconnect_pacing_.connected(ReconnectPacing::Clock::now());
 
   // Arm the read here rather than at the call site, so that a link revived by
   // reconnect() starts receiving again. Nothing else re-posts a read on that
@@ -55,6 +58,28 @@ void CRoseISC::onDisconnected() {
 bool CRoseISC::onShutdown() {
   connected_.store(false, std::memory_order_release);
   return true;
+}
+
+bool CRoseISC::is_outbound() const {
+  const auto* socket = dynamic_cast<const Core::CNetwork_Asio*>(socket_.get());
+  return socket && socket->isRemoteConnection();
+}
+
+void CRoseISC::reconnect_later(const char* peer) {
+  const auto wait = reconnect_pacing_.next(ReconnectPacing::Clock::now());
+  logger_->info("Link to the {} down; reconnecting in {} s", peer, wait.count());
+  if (!reconnect_timer_) {
+    reconnect_timer_ = std::make_unique<asio::steady_timer>(*Core::NetworkThreadPool::GetInstance().Get_IO_Service());
+  }
+  reconnect_timer_->expires_after(wait);
+  reconnect_timer_->async_wait([this, peer](const asio::error_code& error) {
+    if (error) return;  // cancelled: this link is going away
+    if (socket_->reconnect()) {
+      logger_->info("Reconnected to the {}.", peer);
+    } else {
+      reconnect_later(peer);
+    }
+  });
 }
 
 bool CRoseISC::onReceived([[maybe_unused]] uint16_t socket_id_, uint16_t& packet_size_, uint8_t* buffer_) {

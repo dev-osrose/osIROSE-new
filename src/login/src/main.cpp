@@ -12,6 +12,7 @@
 // limitations under the License.
 
 #include <csignal>
+#include <iostream>
 #include <cstdlib>
 #include <chrono>
 #include <cxxopts.hpp>
@@ -21,6 +22,8 @@
 #include "network_thread_pool.h"
 #include "connection.h"
 #include "mysqlconnection.h"
+#include "schema_version.h"
+#include "account_auth.h"
 #include "crash_report.h"
 
 #include "cloginserver.h"
@@ -55,6 +58,9 @@ void CheckUser()
   }
 #endif
 }
+
+std::string token_user;  // --make_token
+int token_minutes = 10;
 
 void ParseCommandLine(int argc, char** argv)
 {
@@ -93,6 +99,13 @@ void ParseCommandLine(int argc, char** argv)
       ->default_value("http://myexternalip.com/raw"), "URL")
     ;
 
+    parser.add_options("Accounts")
+    ("make_token", "Print a one-time login token for this account, then exit",
+      cxxopts::value<std::string>(token_user), "USER")
+    ("token_minutes", "How long a new token can log in", cxxopts::value<int>(token_minutes)
+      ->default_value("10"), "MINUTES")
+    ;
+
     parser.add_options("Database")
     ("db_host", "", cxxopts::value<std::string>()
       ->default_value("127.0.0.1"), "DB_HOST")
@@ -111,7 +124,7 @@ void ParseCommandLine(int argc, char** argv)
     // Check to see if the user wants to see the help text
     if (options.count("help"))
     {
-      std::cout << parser.help({"", "Database", "Networking"}) << std::endl;
+      std::cout << parser.help({"", "Accounts", "Database", "Networking"}) << std::endl;
       exit(0);
     }
 
@@ -172,7 +185,7 @@ void ParseCommandLine(int argc, char** argv)
   }
   catch (const cxxopts::exceptions::exception& ex) {
     std::cout << ex.what() << std::endl;
-    std::cout << parser.help({"", "Database", "Networking"}) << std::endl;
+    std::cout << parser.help({"", "Accounts", "Database", "Networking"}) << std::endl;
     exit(1);
   }
 }
@@ -196,6 +209,21 @@ void deleteStaleSessions() {
   conn(sqlpp::delete_from(session).where(session.time < cutoff));
 }
 
+// --make_token USER: the token goes to stdout, for a launcher or a script.
+int printLoginToken() {
+  const auto& db = Core::Config::getInstance().database();
+  auto conn = Core::mysqlFactory(db.user, db.password, db.database, db.host, db.port);
+  Core::AccountTable accounts{};
+  const auto res = (*conn)(sqlpp::select(accounts.id).from(accounts).where(
+      accounts.accountType == "user" and accounts.username == token_user));
+  if (res.empty()) {
+    std::cerr << "No user account named " << token_user << std::endl;
+    return 1;
+  }
+  std::cout << Core::create_login_token(*conn, res.front().id, std::chrono::minutes{token_minutes}) << std::endl;
+  return 0;
+}
+
 volatile std::sig_atomic_t gSignalStatus = 0;
 } // end namespace
 
@@ -204,6 +232,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, [](int signal){ gSignalStatus = signal; });
     std::signal(SIGTERM, [](int signal){ gSignalStatus = signal; });
     ParseCommandLine(argc, argv);
+    if (!token_user.empty()) return printLoginToken();
 
     Core::Config& config = Core::Config::getInstance();
     Core::CrashReport crash_reporter(config.serverData().core_dump_path, "LoginServer",
@@ -241,6 +270,8 @@ int main(int argc, char* argv[]) {
                 config.database().database,
                 config.database().host,
                 config.database().port));
+
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
 
     // The servers live in their own scope so they are destroyed *before*
     // DeleteInstance() below. They hold a raw pointer to the thread pool and

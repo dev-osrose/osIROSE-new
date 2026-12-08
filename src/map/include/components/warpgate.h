@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <tuple>
 
@@ -21,6 +22,13 @@ namespace Component {
 
     [[nodiscard]] std::tuple<float, float, float> get_center() const {
       return {(max_x + min_x) / 2.f, (max_y + min_y) / 2.f, (max_z + min_z) / 2.f};
+    }
+
+    // How far (x, y) is from the gate's box (cm), 0 inside it.
+    [[nodiscard]] float distance_to(float x, float y) const {
+      const float dx = std::max({min_x - x, 0.f, x - max_x});
+      const float dy = std::max({min_y - y, 0.f, y - max_y});
+      return std::hypot(dx, dy);
     }
 
     [[nodiscard]] bool is_point_in(float x, float y, [[maybe_unused]] float z) const {

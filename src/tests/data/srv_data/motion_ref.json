@@ -1,0 +1,2 @@
+[{"Id": 1, "Male": {"Events": [], "FrameCount": 43.0, "FramesPerSecond": 30.0, "TotalFrameTime": 1.4333333}, "Female": {"Events": [], "FrameCount": 46.0, "FramesPerSecond": 30.0, "TotalFrameTime": 1.5333333}},
+ {"Id": 9, "Male": {"Events": [{"Frame": 8, "Event": 1}], "FrameCount": 27.0, "FramesPerSecond": 30.0, "TotalFrameTime": 0.9}, "Female": null}]

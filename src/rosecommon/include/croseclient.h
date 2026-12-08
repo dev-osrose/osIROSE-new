@@ -30,6 +30,13 @@ class CRoseClient : public CRoseSocket {
   CRoseClient();
   CRoseClient(std::unique_ptr<Core::INetwork> _sock);
   virtual ~CRoseClient();
+
+  // Called every 250 ms while the client is active, from the server's
+  // housekeeping thread: for checks that need time to pass.
+  virtual void tick() {}
+
+  // Whether the server closes this client after 5 minutes without a packet.
+  [[nodiscard]] virtual bool idle_timeout_applies() const { return true; }
 };
 
 }

@@ -5,6 +5,7 @@ set(PROJECT Core)
 project(${PROJECT})
 
 set(SOURCES_HEADER
+    include/chat_line.h
     include/config.h
     include/connectionpool.h
     include/connection.h
@@ -13,6 +14,7 @@ set(SOURCES_HEADER
     )
 
 set(SOURCES_BASE
+    src/chat_line.cpp
     src/config.cpp
     src/connection.cpp
     src/crash_report.cpp
@@ -22,10 +24,15 @@ set(SOURCES_BASE
 
 if (WITH_MYSQL OR WITH_MARIADB)
   list(APPEND SOURCES_HEADER
+      include/account_auth.h
       include/mysqlconnection.h
+      include/schema_version.h
+      include/session_refresh.h
       )
   list(APPEND SOURCES_BASE
+      src/account_auth.cpp
       src/mysqlconnection.cpp
+      src/schema_version.cpp
       )
 endif ()
 

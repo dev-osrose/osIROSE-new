@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memory>
+#include "password_check.h"
 #include "connection.h"
 #include "connectionpool.h"
 #include "ccharisc.h"
@@ -64,21 +65,21 @@ bool CCharISC::serverAuth(RoseCommon::Packet::CliLoginReq&& P) {
     logger_->warn("ISC {} is attempting to auth multiple times.", get_id());
     return false;
   }
-  std::string username_ = Core::escapeData(P.get_username());
-  std::string clientpass = Core::escapeData(P.get_password());
+  std::string username_ = P.get_username();
+  std::string clientpass = P.get_password();
 
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::AccountTable table{};
   try {
     const auto res = conn(sqlpp::select(table.id, table.password)
               .from(table).where(table.accountType == "system" and table.username == username_
-                  and table.password == sqlpp::verbatim<sqlpp::text>(fmt::format("SHA2(CONCAT('{}', salt), 256)", clientpass))));
+                  and Core::password_matches(table.password, table.salt, clientpass)));
 
         if (!res.empty()) {
           state_ = eSTATE::LOGGEDIN;
           return true;
         } else {
-          logger_->error("Map server auth from '{}' failed to auth with User: '{}' Pass: '{}'", get_address(), username_, clientpass);
+          logger_->error("Map server auth from '{}' failed for system account '{}'", get_address(), username_);
         }
   } catch (const sqlpp::exception &e) {
     logger_->error("Error while accessing the database: {}", e.what());
@@ -207,10 +208,9 @@ bool CCharISC::onShutdown() {
 
   if (is_active() == true) {
     if (get_type() == Isc::ServerType::LOGIN) {
-      if (socket_->reconnect() == true) {
-        logger_->info("Reconnected to login server.");
-        result = false;
-      }
+      if (!is_outbound()) return result;
+      reconnect_later("login server");
+      result = false;
     } else {
       auto packet = RoseCommon::Packet::IscShutdown::create(get_type(), get_id());
       std::lock_guard<std::mutex> lock(server_->GetISCListMutex());

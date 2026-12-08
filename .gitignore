@@ -208,3 +208,6 @@ __pycache__
 /3rdparty/CMake
 3rdparty/lib64/
 3rdparty/lib/
+
+# Written by docker/smoke/smoke.sh
+docker/smoke/work/

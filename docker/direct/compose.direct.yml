@@ -1,0 +1,22 @@
+# Development without the node: login, character and map publish their own
+# client ports and tell clients server.json's externalIp, as before the node
+# was put in front. Laid over docker-compose.yml (Compose 2.24.4+):
+#   COMPOSE_FILE=docker-compose.yml:docker/direct/compose.direct.yml docker compose up -d
+services:
+  login:
+    ports:
+      - "${LOGIN_PORT}:29000"
+
+  character:
+    command: !reset []
+    ports:
+      - "${CHARACTER_PORT}:29100"
+
+  map:
+    command: !reset []
+    ports:
+      - "${MAP_START_PORT}-${MAP_END_PORT}:${MAP_START_PORT}-${MAP_END_PORT}"
+
+  # Not started: its ports are the servers' now.
+  node:
+    profiles: [node]
