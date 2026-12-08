@@ -10,10 +10,10 @@
 #include "srv_attack.h"
 #include "srv_damage.h"
 #include "srv_hp_reply.h"
-#include "srv_levelup.h"
 #include "srv_mouse_cmd.h"
-#include "srv_set_exp.h"
 #include "srv_set_hp_and_mp.h"
+#include "srv_stop.h"
+#include "outbox.h"
 
 #include "components/basic_info.h"
 #include "components/combat.h"
@@ -30,65 +30,73 @@
 #include "components/skills.h"
 #include "components/stamina.h"
 #include "components/stats.h"
+#include "components/swing.h"
 #include "components/target.h"
 
-#include "utils/calculation.h"
+#include "combat/battle_stats.h"
+#include "combat/damage.h"
+#include "combat/death.h"
+#include "components/invincible.h"
+#include "combat/experience.h"
+#include "skills/summon_life.h"
+#include "combat/swing.h"
+#include "combat/weight.h"
+#include "components/client.h"
+#include "riding/ride.h"
+#include "riding/riding.h"
+#include "items/ammo.h"
+#include "riding/two_seats.h"
+#include "items/loot.h"
+#include "items/repair.h"
+#include "components/casting.h"
+#include "skills/control.h"
+#include "skills/effects.h"
+#include "srv_skill_damage.h"
+#include "quests/world.h"
+#include "systems/ai.h"
+#include "teams.h"
 
 #include <cmath>
 
 using namespace RoseCommon;
+
+namespace {
+// A monster's Lua hooks, if it has them (made without Lua in tests).
+std::shared_ptr<NpcLuaApi> lua_of(EntitySystem& entitySystem, Entity entity) {
+  const auto* lua = entitySystem.try_get_component<Component::NpcLua>(entity);
+  return lua ? lua->api.lock() : nullptr;
+}
+}  // namespace
 using namespace RoseCommon::Packet;
+
+namespace {
+// A weapon or area skill's damage (PAKWC_SKILL_DAMAGE), with the states
+// that came with it and the kill's drop if any.
+SrvSkillDamage skill_damage(const EntitySystem& es, const Component::tDamage& attack, uint16_t target,
+                            const std::optional<SrvDamage::DroppedItem>& drop) {
+  auto shown = SrvSkillDamage::create(target, static_cast<uint16_t>(attack.attacker_), attack.skill_,
+                                      attack.effect_int_, attack.effect_, static_cast<uint32_t>(attack.value_),
+                                      attack.action_);
+  if (drop) {
+    SrvSkillDamage::SkillDroppedItem item;
+    item.set_x(drop->get_x());
+    item.set_y(drop->get_y());
+    item.set_item(es.item_to_item<SrvSkillDamage>(es.get_entity_from_id(drop->get_id())));
+    item.set_id(drop->get_id());
+    item.set_ownerId(drop->get_ownerId());
+    shown.add_drop(item);
+  }
+  return shown;
+}
+}  // namespace
 
 void Combat::hp_request(EntitySystem& entitySystem, Entity entity, const CliHpReq& packet) {
   auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  if (packet.get_targetId()) {
-    Entity t = entitySystem.get_entity_from_id(packet.get_targetId());
-    if (t != entt::null) {
-      const auto& life = entitySystem.get_component<Component::Life>(t);
-
-      auto p = SrvHpReply::create(packet.get_targetId(), life.hp);
-      entitySystem.send_to(entity, p);
-    }
+  // Only what is in view and has health (not a drop on the ground).
+  const Entity t = entitySystem.get_entity_in_view(entity, packet.get_targetId());
+  if (const auto* life = entitySystem.try_get_component<Component::Life>(t)) {
+    entitySystem.registry().ctx<Outbox>().send(Outbox::To::Entity, entity, SrvHpReply::create(packet.get_targetId(), life->hp));
   }
-}
-
-void Combat::check_for_level_up(EntitySystem& entitySystem, Entity entity, uint16_t sourceId) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
-  auto& attackerLevel = entitySystem.get_component<Component::Level>(entity);
-
-  bool leveled = false;
-  auto exp_required = get_exp_to_level(attackerLevel.level + 1);
-  while ((int64_t)attackerLevel.xp >= exp_required) {
-    int64_t new_exp = attackerLevel.xp - exp_required;
-    attackerLevel.xp = new_exp;
-    ++attackerLevel.level;
-    leveled = true;
-
-    // TODO:: adjust our hp and mp based on our level here
-    // TODO:: give the player attr and skill points
-    basicInfo.statPoints += 9 + attackerLevel.level - ((attackerLevel.level - 1) / 5);
-    basicInfo.skillPoints += (attackerLevel.level / 2) + 1;
-
-    exp_required = get_exp_to_level(attackerLevel.level + 1);
-  }
-
-  if (leveled) {
-    updateStats(entitySystem, entity);
-    auto pLevel =
-        SrvLevelup::create(basicInfo.id, attackerLevel.level, attackerLevel.xp, basicInfo.statPoints, basicInfo.skillPoints);
-    entitySystem.send_to(entity, pLevel);
-  }
-
-  int16_t current_stamina = 0;
-  if (entitySystem.has_component<Component::Stamina>(entity)) {
-    auto& attackerStamina = entitySystem.get_component<Component::Stamina>(entity);
-    current_stamina = attackerStamina.stamina;
-  }
-
-  auto pExp = SrvSetExp::create(attackerLevel.xp, current_stamina);
-  pExp.set_source_id(sourceId);
-  entitySystem.send_to(entity, pExp);
 }
 
 std::pair<float, float> Combat::get_range_position(const EntitySystem& entitySystem, Entity character, Entity target,
@@ -118,8 +126,43 @@ float Combat::get_range_to(const EntitySystem& entitySystem, Entity character, E
   const float dx = char_pos.x - target_pos.x;
   const float dy = char_pos.y - target_pos.y;
 
-  return std::sqrt(dx * dx + dy * dy) * 0.01f;
+  return std::sqrt(dx * dx + dy * dy);
 }
+
+namespace {
+// An attack not taken: the attacker stands where the server has it (its
+// client may have started the swing at the click), as the original answered
+// a target it did not know. Whoever saw it attack or walk sees the stop.
+void refuse_attack(EntitySystem& entitySystem, Entity entity) {
+  const bool attacked = entitySystem.has_component<Component::Target>(entity);
+  const bool walked = entitySystem.has_component<Component::Destination>(entity);
+  entitySystem.remove_component<Component::Target>(entity);
+  entitySystem.remove_component<Component::Destination>(entity);
+  const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
+  const auto& pos = entitySystem.get_component<Component::Position>(entity);
+  entitySystem.registry().ctx<Outbox>().send(attacked || walked ? Outbox::To::Nearby : Outbox::To::Entity, entity,
+                                             SrvStop::create(basicInfo.id, pos.x, pos.y, 0));
+}
+
+// A player attacking goes after its target wherever it went, and stands to
+// swing once in reach (the original's ProcCMD_ATTACK and Goto_TARGET), as
+// its client does by itself: nothing is sent. Monsters chase in
+// Systems::Ai::chase.
+void follow(EntitySystem& entitySystem, Entity entity, Entity target, bool in_reach) {
+  if (in_reach) {
+    entitySystem.remove_component<Component::Destination>(entity);
+    return;
+  }
+  const auto& pos = entitySystem.get_component<Component::Position>(entity);
+  const auto& to = entitySystem.get_component<Component::Position>(target);
+  const float reach = entitySystem.get_component<Component::ComputedValues>(entity).attackRange - 0.1f;
+  const float dx = pos.x - to.x, dy = pos.y - to.y;
+  const float gap = std::hypot(dx, dy);
+  entitySystem.registry().emplace_or_replace<Component::Destination>(
+      entity, to.x + dx / gap * reach, to.y + dy / gap * reach, int16_t{0},
+      static_cast<uint16_t>(std::min(gap - reach, 65535.f)));
+}
+}  // namespace
 
 void Combat::attack(EntitySystem& entitySystem, Entity entity, const CliAttack& packet) {
   auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
@@ -131,57 +174,62 @@ void Combat::attack(EntitySystem& entitySystem, Entity entity, const CliAttack& 
   const auto& values = entitySystem.get_component<Component::ComputedValues>(entity);
   // const auto& stats = entitySystem.get_component<Component::Stats>(entity);
 
-  if (packet.get_targetId()) {
-    Entity t = entitySystem.get_entity_from_id(packet.get_targetId());
-    if (t != entt::null) {
-      auto& target = entitySystem.add_or_replace_component<Component::Target>(entity);
-      target.target = t;
+  // Only what can be hit: in view (its client knows of nothing further
+  // off), alive (not a drop on the ground), not oneself, and not on its side
+  // (checked as skills are); and not when carrying too much, nor from a cart
+  // without arms or fuel, nor from a seat in someone else's.
+  const auto& registry = entitySystem.registry();
+  const Entity t = entitySystem.get_entity_in_view(entity, packet.get_targetId());
+  const auto* targetLife = entitySystem.try_get_component<Component::Life>(t);
+  if (t == entity || !targetLife || targetLife->hp <= 0 || !Teams::team(registry, t) ||
+      Teams::allied(registry, entity, t) || Battle::too_heavy_to_fight(registry, entity) ||
+      (Riding::riding(registry, entity) && !Riding::can_fight(registry, entity)) || Riding::passenger(registry, entity)) {
+    refuse_attack(entitySystem, entity);
+    return;
+  }
+  auto& target = entitySystem.add_or_replace_component<Component::Target>(entity);
+  target.target = t;
 
-      logger->debug("distance to target is {}", get_range_to(entitySystem, entity, t));
+  logger->debug("distance to target is {}", get_range_to(entitySystem, entity, t));
 
-      // TODO: Check distance to target, if not in attack range, move into max attack range
-      if (get_range_to(entitySystem, entity, t) > values.attackRange) {
-        auto& dest = entitySystem.add_or_replace_component<Component::Destination>(entity);
-        auto npos = get_range_position(entitySystem, entity, t, ((values.attackRange * 100) - 0.1f));
-        dest.x = npos.first;
-        dest.y = npos.second;
-        dest.z = 0;
+  // TODO: Check distance to target, if not in attack range, move into max attack range
+  if (get_range_to(entitySystem, entity, t) > values.attackRange) {
+    auto& dest = entitySystem.add_or_replace_component<Component::Destination>(entity);
+    auto npos = get_range_position(entitySystem, entity, t, values.attackRange - 0.1f);
+    dest.x = npos.first;
+    dest.y = npos.second;
+    dest.z = 0;
 
-        const float dx = pos.x - dest.x;
-        const float dy = pos.y - dest.y;
-        dest.dist = std::sqrt(dx * dx + dy * dy);
+    const float dx = pos.x - dest.x;
+    const float dy = pos.y - dest.y;
+    dest.dist = std::sqrt(dx * dx + dy * dy);
 
-        // auto p = SrvMouseCmd::create(basicInfo.id);
-        auto p = SrvAttack::create(basicInfo.id, packet.get_targetId());
-        // p.set_targetId(0);
-        p.set_x(dest.x);
-        p.set_y(dest.y);
-        p.set_z(0);
-        entitySystem.send_nearby(entity, p);
-      } else {
-        // This packet acts as an attack and mouse_cmd all in one, we don't want the mouse_cmd portion
-        // of it as it can cause some issues with attack animations going off before it should
-        auto p = SrvAttack::create(basicInfo.id, packet.get_targetId());
-        p.set_x(pos.x);
-        p.set_y(pos.y);
-        p.set_z(0);
-        entitySystem.send_nearby(entity, p);
-      }
-    }
+    // auto p = SrvMouseCmd::create(basicInfo.id);
+    auto p = SrvAttack::create(basicInfo.id, packet.get_targetId());
+    // p.set_targetId(0);
+    p.set_x(dest.x);
+    p.set_y(dest.y);
+    p.set_z(0);
+    entitySystem.send_nearby(entity, p);
+  } else {
+    // This packet acts as an attack and mouse_cmd all in one; we don't want the mouse_cmd portion
+    // of it as it can cause some issues with attack animations going off before it should
+    auto p = SrvAttack::create(basicInfo.id, packet.get_targetId());
+    p.set_x(pos.x);
+    p.set_y(pos.y);
+    p.set_z(0);
+    entitySystem.send_nearby(entity, p);
   }
 }
 
 void Combat::updateStats(EntitySystem& entitySystem, Entity entity) {
-  Calculations::get_maxhp(entitySystem, entity);
-  Calculations::get_maxmp(entitySystem, entity);
-  Calculations::get_maxweight(entitySystem, entity);
+  Battle::refresh(entitySystem.registry(), entity);
 }
 
 void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
   auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
   const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
   // const auto& pos = entitySystem.get_component<Component::Position>(entity);
-  const auto& level = entitySystem.get_component<Component::Level>(entity);
   auto& life = entitySystem.get_component<Component::Life>(entity);
   auto& values = entitySystem.get_component<Component::ComputedValues>(entity);
 
@@ -194,7 +242,7 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
     int32_t hp = life.hp, mp = 0;
     int stanceModifier = (values.command == RoseCommon::Command::SIT ? 4 : 1);  // This should be if sitting
     if (life.hp > 0 && life.hp < life.maxHp) {
-      auto amount = (int32_t)std::ceil(life.maxHp * 0.02);
+      auto amount = static_cast<int32_t>(std::ceil(life.maxHp * 0.02));
       amount = amount * stanceModifier;
       // TODO: update amount based on equipment values
       // TODO: Take into account HP regen buffs
@@ -227,6 +275,10 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
   // Check if there is damage queued
   if (entitySystem.has_component<Component::Combat>(entity)) {
     auto& queuedDamage = entitySystem.get_component<Component::Combat>(entity);
+    // Nothing hurts an invincible GM, or one revived on a PvP map not long ago.
+    if (entitySystem.has_component<Component::Invincible>(entity) || Control::is_protected(entitySystem.registry(), entity)) {
+      queuedDamage.damage_.clear();
+    }
     int32_t adjusted_hp = life.hp;
     uint32_t total_applied_damage = 0;
 
@@ -239,6 +291,11 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
         logger->debug("Entity '{}' {} is dead already, not applying damage", basicInfo.name, basicInfo.id);
         // attack.value_ = 0;
         continue;
+      }
+      // Who hit a monster, for its drop.
+      if (entitySystem.has_component<Component::Mob>(entity) && entitySystem.is_valid(attacker) &&
+          entitySystem.has_component<Component::Client>(attacker)) {
+        Items::record_hit(entitySystem.registry(), entity, attacker, Items::Clock::now());
       }
 
       if ((adjusted_hp - attack.value_) <= 0) {
@@ -258,42 +315,82 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
         logger->debug("killed entity '{}' {}.", basicInfo.name, basicInfo.id);
 
         if (entitySystem.has_component<Component::Mob>(entity)) {
-          auto& npcLua = entitySystem.get_component<Component::NpcLua>(entity);
-          auto api = npcLua.api.lock();
-          api->on_dead(entity, attacker);
+          if (const auto api = lua_of(entitySystem, entity)) api->on_dead(entity, attacker);
+          Systems::Ai::react(entitySystem.registry(), entity, Ai::Event::Dead, attacker, attack.value_,
+                             Systems::Ai::Clock::now(), Battle::dice());
+        } else {
+          Battle::player_killed(entitySystem.registry(), entity, attacker);
+          if (entitySystem.is_valid(attacker))
+            Systems::Ai::react(entitySystem.registry(), attacker, Ai::Event::Kill, entity, 0, Systems::Ai::Clock::now(),
+                               Battle::dice());
         }
-        Combat::drop_loot(entitySystem, entity, attacker);
 
         attack.action_ &= ~DAMAGE_ACTION_HIT;
         attack.action_ |= DAMAGE_ACTION_DEAD;
-        auto p = SrvDamage::create(attack.attacker_, basicInfo.id, attack.value_, attack.action_);
-        entitySystem.send_nearby(entity, p);
+        // The kill's drop shows as the monster dies.
+        std::optional<SrvDamage::DroppedItem> drop;
+        // A summon's death drops nothing.
+        if (entitySystem.has_component<Component::Mob>(entity) && !Summon::is_summon(entitySystem.registry(), entity)) {
+          drop = Items::drop_loot(entitySystem, entity, Items::Clock::now(), Battle::dice());
+        }
+        if (attack.skill_) {
+          entitySystem.registry().ctx<Outbox>().send(Outbox::To::Nearby, entity,
+                                                     skill_damage(entitySystem, attack, basicInfo.id, drop));
+        } else {
+          auto p = SrvDamage::create(attack.attacker_, basicInfo.id, attack.value_, attack.action_);
+          if (drop) p.add_drop(*drop);
+          entitySystem.send_nearby(entity, p);
+        }
+        // After the death is shown: a monster's death trigger for its
+        // killer; a player's death at another's hand, the map's PK triggers.
+        if (const auto* mob = entitySystem.try_get_component<Component::Mob>(entity)) {
+          if (!Summon::is_summon(entitySystem.registry(), entity)) QuestWorld::npc_died(entitySystem, attacker, mob->id);
+        } else {
+          QuestWorld::pk_death(entitySystem, attacker, entity);
+        }
       } else {
         logger->debug("applied {} damage to entity '{}' {}.", attack.value_, basicInfo.name, basicInfo.id);
 
         if (entitySystem.has_component<Component::Mob>(entity)) {
-          auto& npcLua = entitySystem.get_component<Component::NpcLua>(entity);
-          auto api = npcLua.api.lock();
-          api->on_damaged(entity, attacker);
+          if (const auto api = lua_of(entitySystem, entity)) api->on_damaged(entity, attacker);
+          Systems::Ai::damaged(entitySystem.registry(), entity, attacker, attack.value_, Systems::Ai::Clock::now(),
+                               Battle::dice());
         }
-        auto p = SrvDamage::create(attack.attacker_, basicInfo.id, attack.value_, attack.action_);
-//        entitySystem.send_nearby(entity, p); // Send to party
-        entitySystem.send_to(entity, p);
-        entitySystem.send_to(attacker, p);
+        // Damage wakes a sleeper.
+        Control::wake(entitySystem.registry(), entity);
+        // A player hit wears a piece now and then (Save_Damage), a rider a
+        // part of its cart.
+        if (entitySystem.has_component<Component::Client>(entity)) {
+          auto& hit = entitySystem.registry();
+          Riding::riding(hit, entity) ? Riding::wear_cart_parts(hit, entity, attack.value_, Battle::dice())
+                                      : Items::wear_armour(hit, entity, attack.value_, Battle::dice());
+          // A swing or a bolt (no skill shown) meets the damage shield.
+          if (!attack.skill_) Control::shield_back(hit, entity, attacker, attack.value_);
+        }
+        if (attack.skill_) {
+          entitySystem.registry().ctx<Outbox>().send(Outbox::To::Nearby, entity,
+                                                     skill_damage(entitySystem, attack, basicInfo.id, std::nullopt));
+        } else {
+          auto p = SrvDamage::create(attack.attacker_, basicInfo.id, attack.value_, attack.action_);
+          entitySystem.send_to(entity, p);
+          entitySystem.send_to(attacker, p);
+        }
       }
 
-      // Add this damage to the combat log
+      // Add this damage to the combat log (a summon's counts half for its
+      // owner)
+      const auto logged = Summon::credited(entitySystem.registry(), attacker, attack);
       bool found_log = false;
       for (auto& attack_log : queuedDamage.damage_log_) {
-        if (attack_log.attacker_ == attack.attacker_) {
-          attack_log.value_ += attack.value_;
+        if (attack_log.attacker_ == logged.attacker_) {
+          attack_log.value_ += logged.value_;
           found_log = true;
           break;
         }
       }
 
       if (!found_log) {
-        queuedDamage.damage_log_.push_back(attack);
+        queuedDamage.damage_log_.push_back(logged);
       }
 
       // End the loop if our HP is 0
@@ -306,39 +403,13 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
 
     if (life.hp <= 0) {
       if (entitySystem.has_component<Component::Mob>(entity)) {
-        auto& npcLua = entitySystem.get_component<Component::NpcLua>(entity);
-        auto data = npcLua.data.lock();
-        int32_t give_exp = data->get_give_exp();
-        int32_t xp_out = 1;
-        int32_t level_difference = 0;
-        int32_t server_rate = 100;  // this is the default for a 1x server
-        for (auto& attack_log : queuedDamage.damage_log_) {
-          Entity attacker = entitySystem.get_entity_from_id(attack_log.attacker_);
-          auto& attackerLevel = entitySystem.get_component<Component::Level>(attacker);
-
-          // Start exp out algo
-          level_difference = attackerLevel.level - level.level;
-          if (attack_log.value_ > (life.maxHp * 1.15f)) attack_log.value_ = (life.maxHp * 1.15f);
-
-          float dmgModifier = (attack_log.value_ + life.maxHp / 15.0f + 30);
-          auto expCalc = ((level.level + 3) * give_exp * dmgModifier);
-
-          if (level_difference <= 3)
-            xp_out = expCalc * server_rate / life.maxHp / 370.0f;
-          else if (level_difference < 9)
-            xp_out = expCalc * server_rate / life.maxHp / (level_difference + 3) / 60.0f;
-          else
-            xp_out = expCalc * server_rate / life.maxHp / (level_difference + 3) / 180.0f;
-
-          if (xp_out < 1) xp_out = 1;
-
-          attackerLevel.xp += xp_out;
-          // End exp out algo
-
-          Combat::check_for_level_up(entitySystem, attacker, basicInfo.id);
-
-          xp_out = 1;
-          level_difference = 0;
+        const auto* npcLua = entitySystem.try_get_component<Component::NpcLua>(entity);
+        const auto data = npcLua ? npcLua->data.lock() : nullptr;
+        // A summon's death gives nothing and frees its owner's limit.
+        if (Summon::is_summon(entitySystem.registry(), entity)) {
+          Summon::gone(entitySystem.registry(), entity);
+        } else {
+          Battle::share_kill_exp(entitySystem, entity, static_cast<uint16_t>(data ? data->get_give_exp() : 0));
         }
 
         entitySystem.add_timer(5s, [entity](EntitySystem& entitySystem) { entitySystem.delete_entity(entity); });
@@ -348,28 +419,50 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
       entitySystem.remove_component<Component::Combat>(entity);
       entitySystem.remove_component<Component::Target>(entity);
       entitySystem.remove_component<Component::Destination>(entity);
+      entitySystem.remove_component<Component::Casting>(entity);  // a cast dies with its caster
     }
   }
 
-  if (values.combatDt > 0) values.combatDt -= dt;
+  auto& swing = entitySystem.registry().get_or_emplace<Component::Swing>(entity);
+  swing.until -= dt;
+  swing.on_time -= dt;
+  bool ready = false;
+
+  // A target that is gone (logged out, deleted) is dropped.
+  if (const auto* target = entitySystem.try_get_component<Component::Target>(entity);
+      target && !entitySystem.is_valid(target->target)) {
+    entitySystem.remove_component<Component::Target>(entity);
+  }
 
   // Check to see if we have a target component
   if (entitySystem.has_component<Component::Target>(entity)) {
     auto& target = entitySystem.get_component<Component::Target>(entity);
-    const auto& targetBasicInfo = entitySystem.get_component<Component::BasicInfo>(target.target);
 
-    if (((!entitySystem.has_component<Component::Npc>(target.target) &&
-          entitySystem.has_component<Component::Mob>(target.target)) ||
-         (false && targetBasicInfo.teamId != basicInfo.teamId)))
-    // TODO:: Check if this map has PVP turned on and the target player isn't on my team
-    {
+    // Players and monsters hit those not on their side.
+    if (Teams::team(entitySystem.registry(), target.target) &&
+        !Teams::allied(entitySystem.registry(), entity, target.target)) {
       const auto& targetLife = entitySystem.get_component<Component::Life>(target.target);
       // Are we in attack range?
-      if (targetLife.hp > 0) {
-        if (get_range_to(entitySystem, entity, target.target) <= values.attackRange && values.combatDt <= 0) {
-          // TODO: Correct the DT timing
-          // values.combatDt = 1000 - (250 * (values.atkSpeed * 0.01f));
-          values.combatDt = (100000) / values.atkSpeed;
+      // Asleep or fainted, it does nothing.
+      if (targetLife.hp > 0 && !Control::is_stopped(entitySystem.registry(), entity)) {
+        ready = get_range_to(entitySystem, entity, target.target) <= values.attackRange;
+        if (entitySystem.has_component<Component::Client>(entity)) follow(entitySystem, entity, target.target, ready);
+        if (ready && swing.until <= 0) {
+          const auto period = Battle::swing_period(Battle::attack_motion(entitySystem.registry(), entity), values.atkSpeed);
+          const auto next = Battle::next_swing(swing.ready ? std::optional(swing.on_time) : std::nullopt, 0, period);
+          swing.until = next.until;
+          swing.on_time = next.on_time;
+
+          // A weapon that shoots takes one of its ammunition (Dec_ShotITEM);
+          // with none left the swing does nothing.
+          if (!Items::use_shots(entitySystem.registry(), entity, 1)) {
+            swing.ready = ready;
+            return;
+          }
+
+          // An attack ends one's disguise and revive protection.
+          Control::unmask(entitySystem.registry(), entity);
+          Control::end(entitySystem.registry(), entity, Effects::Kind::REVIVE);
 
           // Put the target into combat
           if (!entitySystem.has_component<Component::Combat>(target.target)) {
@@ -379,11 +472,18 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
           logger->debug("queuing damage to target entity");
           auto& damage = entitySystem.get_component<Component::Combat>(target.target);
 
-          uint32_t action = 0;
-          auto dmg_value = Calculations::get_damage(entitySystem, entity, target.target, 1);
-          if (dmg_value > MAX_DAMAGE) dmg_value = MAX_DAMAGE;
-          if (dmg_value > 0) action |= DAMAGE_ACTION_HIT;
-          damage.addDamage(basicInfo.id, action, dmg_value);
+          const auto& registry = entitySystem.registry();
+          const auto hit = Battle::strike(Battle::fighter(registry, entity), Battle::fighter(registry, target.target),
+                                          Battle::dice());
+          // A miss is not shown at all.
+          if (!hit.missed()) damage.addDamage(basicInfo.id, hit.action, static_cast<int32_t>(hit.damage));
+          // A player's weapon wears with each swing (Dec_WeaponLife); from a
+          // cart, its arms, and the engine uses fuel.
+          if (entitySystem.has_component<Component::Client>(entity)) {
+            auto& swung = entitySystem.registry();
+            Riding::riding(swung, entity) ? Riding::wear_cart(swung, entity, Battle::dice())
+                                          : Items::wear_weapon(swung, entity, Battle::dice());
+          }
           logger->debug("{} damage queued", damage.damage_.size());
         }
       } else {
@@ -391,168 +491,6 @@ void Combat::update(EntitySystem& entitySystem, Entity entity, uint32_t dt) {
       }
     }
   }
+  swing.ready = ready;
 }
 
-Entity Combat::get_closest_spawn(EntitySystem& entitySystem, Entity player) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  logger->trace("Combat::get_closest_spawn start");
-  const auto& position = entitySystem.get_component<Component::Position>(player);
-
-  Entity closest = {};
-  float closestDist = 999999999999;
-
-  for (Entity entity :
-       entitySystem.get_entities_with_components<Component::BasicInfo, Component::Position, Component::PlayerSpawn>()) {
-    const auto& spawnPosition = entitySystem.get_component<Component::Position>(entity);
-
-    if (spawnPosition.map != position.map) continue;
-
-    float dx = spawnPosition.x - position.x;
-    float dy = spawnPosition.y - position.y;
-    float distance = std::sqrt(dx * dx + dy * dy);
-
-    if (distance < closestDist) {
-      closest = entity;
-      closestDist = distance;
-    }
-  }
-  logger->trace("Combat::get_closest_spawn end");
-  return closest;
-}
-
-Entity Combat::get_saved_spawn(EntitySystem& entitySystem, Entity player) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  logger->trace("Combat::get_saved_spawn start");
-  const auto& position = entitySystem.get_component<Component::Position>(player);
-
-  for (Entity entity :
-       entitySystem.get_entities_with_components<Component::BasicInfo, Component::Position, Component::PlayerSpawn>()) {
-    const auto& spawninfo = entitySystem.get_component<Component::PlayerSpawn>(entity);
-    if (spawninfo.type == Component::PlayerSpawn::RESPAWN_POINT) {
-      const auto& spawnPosition = entitySystem.get_component<Component::Position>(entity);
-
-      if (spawnPosition.map == position.spawn) return entity;
-    }
-  }
-
-  logger->trace("Combat::get_saved_spawn unable to find the saved spawn point");
-  return {};
-}
-
-Entity Combat::get_start_spawn(EntitySystem& entitySystem) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  logger->trace("Combat::get_start_spawn start");
-  for (Entity entity :
-       entitySystem.get_entities_with_components<Component::Position, Component::PlayerSpawn>()) {
-    const auto& spawninfo = entitySystem.get_component<Component::PlayerSpawn>(entity);
-    if (spawninfo.type == Component::PlayerSpawn::START_POINT) return entity;
-  }
-
-  return {};
-}
-
-std::tuple<uint16_t, float, float> Combat::get_spawn_point(EntitySystem& entitySystem, Entity entity, int type) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
-  const auto& pos = entitySystem.get_component<Component::Position>(entity);
-  uint16_t map_id = pos.map;
-  float x = 520000.f, y = 520000.f;
-
-  switch (type) {
-    case CliReviveReq::ReviveRequest::REVIVE_POSITION: {
-      if (Entity e = get_closest_spawn(entitySystem, entity); e != entt::null) {
-        auto& dest = entitySystem.get_component<Component::Position>(e);
-        x = dest.x + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-        y = dest.y + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-      }
-      break;
-    }
-    case CliReviveReq::ReviveRequest::SAVE_POSITION: {
-      if (Entity e = get_saved_spawn(entitySystem, entity); e != entt::null) {
-        auto& dest = entitySystem.get_component<Component::Position>(e);
-
-        if (dest.map == 20 && basicInfo.job) {
-          if (Entity e = get_closest_spawn(entitySystem, entity); e != entt::null) {
-            auto& dest = entitySystem.get_component<Component::Position>(e);
-            x = dest.x + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-            y = dest.y + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-          }
-          break;
-        }
-
-        if (pos.map != dest.map) {
-          map_id = dest.map;
-        }
-        x = dest.x + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-        y = dest.y + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-      }
-      break;
-    }
-    case CliReviveReq::ReviveRequest::START_POSITION: {
-      if (Entity e = get_start_spawn(entitySystem); e != entt::null) {
-        auto& dest = entitySystem.get_component<Component::Position>(e);
-        x = dest.x + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-        y = dest.y + (Core::Random::getInstance().get_uniform(0, 1001) - 500);
-      }
-      break;
-    }
-    case CliReviveReq::ReviveRequest::CURRENT_POSITION: {
-      x = pos.x;
-      y = pos.y;
-      break;
-    }
-    default: {
-      // logger->warn("Combat::get_spawn_point player {} sent a revive type that doesn't exist...", basicInfo.name);
-      break;
-    }
-  }
-  return {map_id, x, y};
-}
-
-void Combat::revive(EntitySystem& entitySystem, Entity entity, const RoseCommon::Packet::CliReviveReq& packet) {
-  auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-  logger->trace("Combat::revive");
-
-  auto& life = entitySystem.get_component<Component::Life>(entity);
-  auto& magic = entitySystem.get_component<Component::Magic>(entity);
-
-  auto dest = get_spawn_point(entitySystem, entity, packet.get_reviveType());
-  if (life.hp <= 0) {
-    life.hp = (life.maxHp * 0.3f);
-    magic.mp = 0;
-  }
-
-  entitySystem.teleport_entity(entity, std::get<1>(dest), std::get<2>(dest), std::get<0>(dest));
-}
-
-int64_t Combat::get_exp_to_level(int level) {
-  if (level > 210) level = 210;
-
-  if (level <= 15) return (int64_t)((level + 3) * (level) * (level + 10) * 0.7);
-
-  if (level <= 50) return (int64_t)((level - 5) * (level + 2) * (level + 2) * 2.2);
-
-  if (level <= 100) return (int64_t)((level - 5) * (level + 2) * (level - 38) * 9);
-
-  if (level <= 139) return (int64_t)((level + 27) * (level + 34) * (level + 220));
-
-  return (int64_t)((level - 15) * (level + 7) * (level - 126) * 41);
-}
-
-void Combat::drop_loot(EntitySystem& entitySystem, Entity entity, Entity owner) {
-  // TODO: compute drop
-  const auto& lua_component = entitySystem.get_component<Component::NpcLua>(entity);
-  const auto& lua_data = lua_component.data.lock();
-  if (!lua_data) {
-    // TODO: log?
-    return;  // no data, no drop!
-  }
-  if (Core::Random::getInstance().get_uniform(0, 100) <= lua_data->get_drop_money()) {
-    const auto& pos = entitySystem.get_component<Component::Position>(entity);
-    auto [posX, posY] = Core::Random::getInstance().random_in_circle(pos.x, pos.y, 200.f);  // TODO: change that value??
-    const int64_t amount = 100;                                                             // TODO: change that value
-    const float deviation = 0.05f;
-    Items::drop_item(entitySystem, entitySystem.create_zuly(Core::Random::getInstance().get_normal(amount, deviation)),
-                     posX, posY, owner);
-  }
-}

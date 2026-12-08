@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace Component {
   struct Item {
     bool isCreated;

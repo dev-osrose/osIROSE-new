@@ -5,52 +5,34 @@ set(PROJECT Core)
 project(${PROJECT})
 
 set(SOURCES_HEADER
-    include/threadpool.h
-    include/logconsole.h
-    include/cnetwork_asio.h
+    include/chat_line.h
     include/config.h
-    include/logconsole.h
-    include/network_thread_pool.h
-    include/inetwork.h
     include/connectionpool.h
     include/connection.h
-    include/platform_defines.h
     include/crash_report.h
     include/health_server.h
     )
 
 set(SOURCES_BASE
-    src/logconsole.cpp
-    src/cnetwork_asio.cpp
+    src/chat_line.cpp
     src/config.cpp
     src/connection.cpp
+    src/crash_report.cpp
     src/health_server.cpp
     )
-
-if (GCC OR CLANG)
-  list(APPEND SOURCES_HEADER
-      include/unix/crash_report.h
-      )
-
-  list(APPEND SOURCES_BASE
-      src/unix/crash_report.cpp
-      )
-else ()
-  list(APPEND SOURCES_HEADER
-      include/win32/crash_report.h
-      )
-  list(APPEND SOURCES_BASE
-      src/win32/crash_report.cpp
-      )
-endif ()
 
 
 if (WITH_MYSQL OR WITH_MARIADB)
   list(APPEND SOURCES_HEADER
+      include/account_auth.h
       include/mysqlconnection.h
+      include/schema_version.h
+      include/session_refresh.h
       )
   list(APPEND SOURCES_BASE
+      src/account_auth.cpp
       src/mysqlconnection.cpp
+      src/schema_version.cpp
       )
 endif ()
 
@@ -80,11 +62,11 @@ target_include_directories(${PROJECT}
     )
 
 # Make sure the SQL headers are created before core is created
-add_dependencies(${PROJECT} spdlog osiroseDatabase_generated logDatabase_generated)
+add_dependencies(${PROJECT} osiroseDatabase_generated logDatabase_generated)
 
 add_dependencies(${PROJECT} osirose_common::osirose_common)
 target_link_libraries(${PROJECT}
-    PRIVATE
+    PUBLIC
     osirose_common::osirose_common
 )
 
@@ -101,30 +83,37 @@ target_link_libraries(${PROJECT}
     CURL::libcurl
     )
 
-# Since we use networking, we need to link the winsock libs for windows
 if (MINGW)
   target_link_libraries(${PROJECT}
       PUBLIC
       wsock32 ws2_32
       )
-elseif (MSVC)
+endif ()
+
+# Crashpad stays PRIVATE: crash_report.h is pimpl'd, so nothing outside
+# crash_report.cpp needs crashpad's headers or libraries. The servers only need
+# crashpad_handler to exist next to them at runtime.
+if (WITH_CRASH_REPORTS)
+  target_compile_definitions(${PROJECT} PRIVATE ENABLE_CRASH_REPORTS)
   target_link_libraries(${PROJECT}
-      PUBLIC
-      wsock32.lib
+      PRIVATE
+      utils::crashpad
       )
+  # Nothing links the handler, so make sure it is still built and copied.
+  add_dependencies(${PROJECT} crashpad_handler)
 endif ()
 
 if (WITH_MARIADB)
-  add_dependencies(${PROJECT} sqlpp11::mariadb)
+  add_dependencies(${PROJECT} sqlpp23::mariadb)
   target_link_libraries(${PROJECT}
       PUBLIC
-      sqlpp11::mariadb
+      sqlpp23::mariadb
       )
 elseif (WITH_MYSQL)
-  add_dependencies(${PROJECT} sqlpp11::mysql)
+  add_dependencies(${PROJECT} sqlpp23::mysql)
   target_link_libraries(${PROJECT}
       PUBLIC
-      sqlpp11::mysql
+      sqlpp23::mysql
       )
 endif ()
 

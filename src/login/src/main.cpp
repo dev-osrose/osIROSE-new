@@ -12,6 +12,7 @@
 // limitations under the License.
 
 #include <csignal>
+#include <iostream>
 #include <cstdlib>
 #include <chrono>
 #include <cxxopts.hpp>
@@ -21,10 +22,13 @@
 #include "network_thread_pool.h"
 #include "connection.h"
 #include "mysqlconnection.h"
+#include "schema_version.h"
+#include "account_auth.h"
 #include "crash_report.h"
 
 #include "cloginserver.h"
 #include "health_server.h"
+#include "rose_ssl_config.h"
 
 namespace {
 void DisplayTitle()
@@ -54,6 +58,9 @@ void CheckUser()
   }
 #endif
 }
+
+std::string token_user;  // --make_token
+int token_minutes = 10;
 
 void ParseCommandLine(int argc, char** argv)
 {
@@ -92,6 +99,13 @@ void ParseCommandLine(int argc, char** argv)
       ->default_value("http://myexternalip.com/raw"), "URL")
     ;
 
+    parser.add_options("Accounts")
+    ("make_token", "Print a one-time login token for this account, then exit",
+      cxxopts::value<std::string>(token_user), "USER")
+    ("token_minutes", "How long a new token can log in", cxxopts::value<int>(token_minutes)
+      ->default_value("10"), "MINUTES")
+    ;
+
     parser.add_options("Database")
     ("db_host", "", cxxopts::value<std::string>()
       ->default_value("127.0.0.1"), "DB_HOST")
@@ -110,7 +124,7 @@ void ParseCommandLine(int argc, char** argv)
     // Check to see if the user wants to see the help text
     if (options.count("help"))
     {
-      std::cout << parser.help({"", "Database", "Networking"}) << std::endl;
+      std::cout << parser.help({"", "Accounts", "Database", "Networking"}) << std::endl;
       exit(0);
     }
 
@@ -142,10 +156,13 @@ void ParseCommandLine(int argc, char** argv)
       config.serverData().autoConfigureUrl = options["url"].as<std::string>();
     }
 
+    // Only record the override here. The pool is created further down, once
+    // serverData().maxThreads holds its final value -- only the first
+    // GetInstance() sizes it, so creating it in this block left the configured
+    // maxThreads permanently ignored in favour of the default.
     if( options.count("max_threads") )
     {
       config.serverData().maxThreads = options["max_threads"].as<int>();
-      Core::NetworkThreadPool::GetInstance(config.serverData().maxThreads);
     }
 
     if( options.count("core_path") )
@@ -168,14 +185,14 @@ void ParseCommandLine(int argc, char** argv)
   }
   catch (const cxxopts::exceptions::exception& ex) {
     std::cout << ex.what() << std::endl;
-    std::cout << parser.help({"", "Database", "Networking"}) << std::endl;
+    std::cout << parser.help({"", "Accounts", "Database", "Networking"}) << std::endl;
     exit(1);
   }
 }
 
 void deleteStaleSessions() {
   using namespace std::chrono_literals;
-  using ::date::floor;
+  using std::chrono::floor;
   static std::chrono::steady_clock::time_point time{};
   if (Core::Time::GetTickCount() - time < 5min)
     return;
@@ -183,8 +200,28 @@ void deleteStaleSessions() {
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::SessionTable session{};
   Core::AccountTable table{};
-  conn(sqlpp::update(table.join(session).on(table.id == session.userid)).set(table.online = 0).where(session.time < floor<std::chrono::minutes>(std::chrono::system_clock::now()) - 5min));
-  conn(sqlpp::remove_from(session).where(session.time < floor<std::chrono::minutes>(std::chrono::system_clock::now()) - 5min));
+  const auto cutoff = floor<std::chrono::minutes>(std::chrono::system_clock::now()) - 5min;
+  // sqlpp23 dropped UPDATE ... JOIN, so the join becomes a sub-select. The
+  // sub-select reads `sessions` while we update `accounts`, so this stays a
+  // legal MySQL statement.
+  conn(sqlpp::update(table).set(table.online = 0)
+       .where(table.id.in(sqlpp::select(session.userid).from(session).where(session.time < cutoff))));
+  conn(sqlpp::delete_from(session).where(session.time < cutoff));
+}
+
+// --make_token USER: the token goes to stdout, for a launcher or a script.
+int printLoginToken() {
+  const auto& db = Core::Config::getInstance().database();
+  auto conn = Core::mysqlFactory(db.user, db.password, db.database, db.host, db.port);
+  Core::AccountTable accounts{};
+  const auto res = (*conn)(sqlpp::select(accounts.id).from(accounts).where(
+      accounts.accountType == "user" and accounts.username == token_user));
+  if (res.empty()) {
+    std::cerr << "No user account named " << token_user << std::endl;
+    return 1;
+  }
+  std::cout << Core::create_login_token(*conn, res.front().id, std::chrono::minutes{token_minutes}) << std::endl;
+  return 0;
 }
 
 volatile std::sig_atomic_t gSignalStatus = 0;
@@ -195,10 +232,11 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, [](int signal){ gSignalStatus = signal; });
     std::signal(SIGTERM, [](int signal){ gSignalStatus = signal; });
     ParseCommandLine(argc, argv);
+    if (!token_user.empty()) return printLoginToken();
 
     Core::Config& config = Core::Config::getInstance();
-    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "LoginServer");
-    crash_reporter.set_url(config.serverData().crash_report_url);
+    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "LoginServer",
+                                     config.serverData().crash_report_url);
 
     auto console = Core::CLog::GetLogger(Core::log_type::GENERAL);
     Core::CLog::SetLevel((spdlog::level::level_enum)config.loginServer().logLevel);
@@ -233,47 +271,66 @@ int main(int argc, char* argv[]) {
                 config.database().host,
                 config.database().port));
 
-    CLoginServer iscServer(true);
-    CLoginServer clientServer(false, &iscServer);
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
 
-    clientServer.init(config.serverData().listenIp, config.loginServer().clientPort);
-    clientServer.listen();
+    // The servers live in their own scope so they are destroyed *before*
+    // DeleteInstance() below. They hold a raw pointer to the thread pool and
+    // were constructed against the io_context it owns, so destroying them after
+    // the pool is a use-after-free in ~CNetwork_Asio.
+    {
+      CLoginServer iscServer(true);
+      CLoginServer clientServer(false, &iscServer);
 
-    iscServer.init(config.serverData().iscListenIp, config.loginServer().iscPort);
-    iscServer.listen();
-
-    Core::HealthServer healthServer;
-    healthServer.addCheck([&clientServer]() {
-      return std::make_pair(clientServer.is_active(), "Client TCP server is not active");
-    });
-    healthServer.addCheck([&iscServer]() {
-      return std::make_pair(iscServer.is_active(), "ISC TCP server is not active");
-    });
-    healthServer.addCheck([]() {
-      try {
-        auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-        return std::make_pair(true, "");
-      } catch (...) {
-        return std::make_pair(false, "DB connection is down");
+      clientServer.init(config.serverData().listenIp, config.loginServer().clientPort);
+      if (!RoseCommon::ApplySslServerConfig(clientServer, config, "login client")) return 1;
+      if (!clientServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the client port. Aborting.");
+        return 1;
       }
-    });
-    healthServer.start(config.loginServer().healthPort);
 
-    while (clientServer.is_active()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      deleteStaleSessions();
-
-      if(gSignalStatus != 0) {
-        healthServer.setUnhealthy("Service shutting down");
-        clientServer.shutdown(true);
-        iscServer.shutdown(true);
+      iscServer.init(config.serverData().iscListenIp, config.loginServer().iscPort);
+      if (!RoseCommon::ApplySslServerConfig(iscServer, config, "login ISC")) return 1;
+      if (!iscServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the ISC port. Aborting.");
+        return 1;
       }
-    }
 
-    std::this_thread::sleep_for(std::chrono::seconds(1)); // we sleep to let all of the other threads time to catch up
+      Core::HealthServer healthServer;
+      healthServer.addCheck([&clientServer]() {
+        return std::make_pair(clientServer.is_active(), "Client TCP server is not active");
+      });
+      healthServer.addCheck([&iscServer]() {
+        return std::make_pair(iscServer.is_active(), "ISC TCP server is not active");
+      });
+      healthServer.addCheck([]() {
+        try {
+          auto conn = Core::connectionPool.getConnection<Core::Osirose>();
+          return std::make_pair(true, "");
+        } catch (...) {
+          return std::make_pair(false, "DB connection is down");
+        }
+      });
+      healthServer.start(config.loginServer().healthPort);
 
-    if(auto log = console.lock())
-      log->info( "Server shutting down..." );
+      while (clientServer.is_active()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        deleteStaleSessions();
+
+        if(gSignalStatus != 0) {
+          healthServer.setUnhealthy("Service shutting down");
+          clientServer.shutdown(true);
+          iscServer.shutdown(true);
+        }
+      }
+
+      std::this_thread::sleep_for(std::chrono::seconds(1)); // we sleep to let all of the other threads time to catch up
+
+      if(auto log = console.lock())
+        log->info( "Server shutting down..." );
+    }   // servers destroyed here, while the io_context is still alive
+
     Core::NetworkThreadPool::DeleteInstance();
     spdlog::shutdown();
     spdlog::drop_all();

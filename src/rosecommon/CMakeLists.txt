@@ -10,6 +10,7 @@ set( SOURCES_HEADER
   include/croseclient.h
   include/croseisc.h
   include/itemdb.h
+  include/rose_ssl_config.h
 )
 
 SET(SOURCES_BASE
@@ -17,7 +18,6 @@ SET(SOURCES_BASE
   src/croseserver.cpp
   src/croseclient.cpp
   src/croseisc.cpp
-  src/itemdb.cpp
 )
 
 add_library(${PROJECT} STATIC ${SOURCES_BASE} ${SOURCES_HEADER})

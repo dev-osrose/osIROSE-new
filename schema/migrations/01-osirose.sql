@@ -65,6 +65,13 @@ CREATE TABLE `characters` (
   `faction_points1` int(11) unsigned NOT NULL DEFAULT '0',
   `faction_points2` int(11) unsigned NOT NULL DEFAULT '0',
   `faction_points3` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points4` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points5` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points6` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points7` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points8` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points9` int(11) unsigned NOT NULL DEFAULT '0',
+  `faction_points10` int(11) unsigned NOT NULL DEFAULT '0',
   `face` int(11) unsigned NOT NULL DEFAULT '0',
   `hair` int(11) unsigned NOT NULL DEFAULT '0',
   `stone` int(11) unsigned NOT NULL DEFAULT '0',
@@ -85,10 +92,13 @@ CREATE TABLE `characters` (
   `skill_points` int(10) unsigned NOT NULL DEFAULT '0',
   `penalty_exp` bigint(20) unsigned DEFAULT '0',
   `revive_map` int(11) NOT NULL DEFAULT '1',
+  `revive_x` float DEFAULT NULL,
+  `revive_y` float DEFAULT NULL,
   `map` int(11) NOT NULL DEFAULT '20',
   `x` bigint(32) NOT NULL DEFAULT '520000',
   `y` bigint(32) NOT NULL DEFAULT '520000',
   `delete_date` datetime DEFAULT NULL COMMENT 'Time until the character gets deleted',
+  `muted_until` datetime DEFAULT NULL COMMENT 'No chat until then (a GM''s /mute)',
   `pk_flag` int(10) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `id_UNIQUE` (`id`),
@@ -108,9 +118,10 @@ DROP TABLE IF EXISTS `friends`;
 CREATE TABLE `friends` (
   `char_id` int(10) unsigned NOT NULL DEFAULT '0',
   `friend_id` int(10) unsigned NOT NULL DEFAULT '0',
-  PRIMARY KEY (`char_id`),
-  KEY `char_id_idx` (`char_id`,`friend_id`),
-  CONSTRAINT `charid` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
+  PRIMARY KEY (`char_id`,`friend_id`),
+  KEY `friend_id_idx` (`friend_id`),
+  CONSTRAINT `charid` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `friendid` FOREIGN KEY (`friend_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
@@ -132,6 +143,8 @@ CREATE TABLE `inventory` (
   `gem_opt` int(11) unsigned NOT NULL DEFAULT '0',
   `socket` int(10) unsigned NOT NULL DEFAULT '0',
   `durability` int(10) unsigned NOT NULL DEFAULT '0',
+  `life` smallint(5) unsigned NOT NULL DEFAULT '1000',
+  `appraised` tinyint(1) NOT NULL DEFAULT '1',
   `price` int(11) unsigned NOT NULL DEFAULT '0',
   `storage_type` enum('inventory','wishlist','storage') NOT NULL DEFAULT 'inventory',
   PRIMARY KEY (`uid`),
@@ -139,37 +152,6 @@ CREATE TABLE `inventory` (
   KEY `char_id_idx` (`char_id`),
   CONSTRAINT `char_id` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB AUTO_INCREMENT=4 DEFAULT CHARSET=utf8;
-/*!40101 SET character_set_client = @saved_cs_client */;
-
---
--- Table structure for table `item_db`
---
-
-DROP TABLE IF EXISTS `item_db`;
-/*!40101 SET @saved_cs_client     = @@character_set_client */;
- SET character_set_client = utf8mb4 ;
-CREATE TABLE `item_db` (
-  `type` tinyint(2) NOT NULL DEFAULT '0',
-  `id` smallint(5) unsigned NOT NULL DEFAULT '0',
-  `name` varchar(50) NOT NULL DEFAULT '',
-  `desc` varchar(500) NOT NULL DEFAULT '',
-  `subtype` smallint(3) NOT NULL DEFAULT '0',
-  `price_buy` mediumint(10) unsigned DEFAULT NULL,
-  `price_sell` mediumint(10) unsigned DEFAULT NULL,
-  `weight` smallint(5) unsigned NOT NULL DEFAULT '0',
-  `quality` smallint(5) unsigned NOT NULL DEFAULT '0',
-  `attack` smallint(3) unsigned DEFAULT NULL,
-  `defense` smallint(3) unsigned DEFAULT NULL,
-  `range` smallint(2) unsigned DEFAULT NULL,
-  `slots` tinyint(2) unsigned DEFAULT NULL,
-  `equip_jobs` int(12) unsigned DEFAULT NULL,
-  `equip_genders` tinyint(2) unsigned DEFAULT NULL,
-  `equip_level` tinyint(3) unsigned DEFAULT NULL,
-  `refinable` tinyint(1) unsigned DEFAULT NULL,
-  `view_id` smallint(3) unsigned DEFAULT NULL,
-  `script` text,
-  PRIMARY KEY (`type`,`id`)
-) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
@@ -183,12 +165,33 @@ CREATE TABLE `list_clan` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `logo` int(11) DEFAULT NULL,
   `back` int(11) DEFAULT NULL,
+  `mark` blob DEFAULT NULL,
+  `mark_at` bigint(20) DEFAULT NULL,
   `name` varchar(50) DEFAULT NULL,
-  `cp` int(11) DEFAULT NULL,
-  `grade` int(11) DEFAULT NULL,
-  `slogan` varchar(100) DEFAULT NULL,
-  `news` varchar(200) DEFAULT NULL,
-  PRIMARY KEY (`id`)
+  `cp` int(11) DEFAULT '0',
+  `grade` int(11) DEFAULT '1',
+  `money` bigint(20) NOT NULL DEFAULT '0',
+  `slogan` varchar(128) DEFAULT NULL,
+  `news` varchar(368) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `list_clan_name_UNIQUE` (`name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `clan_skills`
+--
+
+DROP TABLE IF EXISTS `clan_skills`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+ SET character_set_client = utf8mb4 ;
+CREATE TABLE `clan_skills` (
+  `clan_id` int(11) NOT NULL,
+  `slot` tinyint(3) unsigned NOT NULL,
+  `skill` smallint(6) NOT NULL,
+  `expires` int(11) unsigned NOT NULL DEFAULT '0',
+  PRIMARY KEY (`clan_id`,`slot`),
+  CONSTRAINT `clan_skills_clan` FOREIGN KEY (`clan_id`) REFERENCES `list_clan` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 /*!40101 SET character_set_client = @saved_cs_client */;
 
@@ -231,6 +234,39 @@ CREATE TABLE `party_members` (
 
 
 --
+-- Table structure for table `login_tokens`
+--
+-- One-time login tokens made by `LoginServer --make-token USER`. Only the
+-- SHA-256 of a token is kept. A token logs in once (used = 1); after that it
+-- lets that account's session join the char and map servers.
+--
+
+DROP TABLE IF EXISTS `login_tokens`;
+CREATE TABLE `login_tokens` (
+  `token_hash` char(64) NOT NULL,
+  `account_id` int(11) unsigned NOT NULL,
+  `expires_at` datetime NOT NULL,
+  `used` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`token_hash`),
+  KEY `account_id` (`account_id`),
+  CONSTRAINT `login_tokens_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+--
+-- Table structure for table `schema_version`
+--
+-- The schema/updates this schema includes: a database made from this file is
+-- current. Add the number of each new update here too.
+--
+
+DROP TABLE IF EXISTS `schema_version`;
+CREATE TABLE `schema_version` (
+  `version` int(10) unsigned NOT NULL,
+  PRIMARY KEY (`version`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+INSERT INTO `schema_version` VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15),(16);
+
+--
 -- Table structure for table `sessions`
 --
 
@@ -260,6 +296,7 @@ CREATE TABLE `skill` (
   `char_id` int(10) unsigned NOT NULL DEFAULT '0',
   `id` smallint(5) unsigned NOT NULL DEFAULT '0',
   `level` tinyint(3) unsigned NOT NULL DEFAULT '0',
+  `slot` smallint(5) unsigned DEFAULT NULL,
   PRIMARY KEY (`char_id`,`id`),
   CONSTRAINT `id` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
@@ -288,6 +325,23 @@ CREATE TABLE `skill_db` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `bank`
+--
+-- The account's bank: its money, its password's hash and the character
+-- holding it. Its items are in `storage`.
+--
+
+DROP TABLE IF EXISTS `bank`;
+CREATE TABLE `bank` (
+  `account_id` int(11) unsigned NOT NULL,
+  `money` bigint(20) NOT NULL DEFAULT '0',
+  `password` varchar(128) DEFAULT NULL COMMENT 'argon2id hash (PHC string); never the password',
+  `holder` int(11) unsigned DEFAULT NULL COMMENT 'The character holding it; NULL when none',
+  PRIMARY KEY (`account_id`),
+  CONSTRAINT `bank_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+--
 -- Table structure for table `storage`
 --
 
@@ -295,18 +349,84 @@ DROP TABLE IF EXISTS `storage`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
  SET character_set_client = utf8mb4 ;
 CREATE TABLE `storage` (
-  `owner` int(11) NOT NULL,
-  `itemnum` int(11) NOT NULL,
-  `itemtype` int(11) NOT NULL,
-  `refine` int(11) NOT NULL,
-  `durability` int(11) NOT NULL DEFAULT '40',
-  `lifespan` int(11) NOT NULL DEFAULT '100',
-  `slotnum` int(11) NOT NULL,
-  `count` int(11) NOT NULL DEFAULT '1',
-  `stats` int(11) NOT NULL DEFAULT '0',
-  `socketed` int(11) NOT NULL DEFAULT '0',
-  `appraised` int(11) NOT NULL DEFAULT '0',
-  `gem` int(11) NOT NULL DEFAULT '0'
+  `account_id` int(11) unsigned NOT NULL,
+  `slot` smallint(5) unsigned NOT NULL,
+  `itemtype` tinyint(3) unsigned NOT NULL,
+  `itemid` smallint(5) unsigned NOT NULL,
+  `amount` int(11) unsigned NOT NULL DEFAULT '1',
+  `refine` tinyint(3) unsigned NOT NULL DEFAULT '0',
+  `durability` tinyint(3) unsigned NOT NULL DEFAULT '0',
+  `life` smallint(5) unsigned NOT NULL DEFAULT '0',
+  `gem_opt` smallint(5) unsigned NOT NULL DEFAULT '0',
+  `socket` tinyint(1) NOT NULL DEFAULT '0',
+  `appraised` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`account_id`,`slot`),
+  CONSTRAINT `storage_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `hotbar`
+--
+
+DROP TABLE IF EXISTS `hotbar`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+ SET character_set_client = utf8mb4 ;
+CREATE TABLE `hotbar` (
+  `char_id` int(11) unsigned NOT NULL,
+  `slot` tinyint(3) unsigned NOT NULL,
+  `type` tinyint(3) unsigned NOT NULL,
+  `slot_id` smallint(5) unsigned NOT NULL,
+  PRIMARY KEY (`char_id`,`slot`),
+  CONSTRAINT `hotbar_character` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `memos`
+--
+
+DROP TABLE IF EXISTS `memos`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+ SET character_set_client = utf8mb4 ;
+CREATE TABLE `memos` (
+  `id` int(11) unsigned NOT NULL AUTO_INCREMENT,
+  `char_id` int(11) unsigned NOT NULL,
+  `date` int(11) unsigned NOT NULL,
+  `sender` varchar(24) NOT NULL,
+  `message` varchar(800) NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `memos_char_id_idx` (`char_id`),
+  CONSTRAINT `memos_character` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `npc_variable`
+--
+
+DROP TABLE IF EXISTS `npc_variable`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+ SET character_set_client = utf8mb4 ;
+CREATE TABLE `npc_variable` (
+  `npc_id` smallint(5) unsigned NOT NULL,
+  `vars` varchar(255) NOT NULL,
+  PRIMARY KEY (`npc_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `quest_data`
+--
+
+DROP TABLE IF EXISTS `quest_data`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+ SET character_set_client = utf8mb4 ;
+CREATE TABLE `quest_data` (
+  `char_id` int(11) unsigned NOT NULL,
+  `data` longtext NOT NULL,
+  PRIMARY KEY (`char_id`),
+  CONSTRAINT `quest_data_character` FOREIGN KEY (`char_id`) REFERENCES `characters` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 /*!40101 SET character_set_client = @saved_cs_client */;
 

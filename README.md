@@ -25,6 +25,19 @@ You can override the port using the `HEALTH_PORT` environment variable.
 ### Endpoints
 - `GET /health`: Returns `200 OK` with `{ "status": "ok" }` if the service is healthy, or `503 Service Unavailable` with a reason if it's unhealthy.
 
+### What each service checks
+
+| Server | Checks |
+|---|---|
+| login | client listener, ISC listener, DB |
+| character | client listener, ISC listener, **ISC client → login**, DB |
+| map | **all per-map listeners**, **ISC client → character**, DB |
+
+The ISC-client checks call `CRoseISC::is_connected()`, which is driven purely by the socket's
+connect/disconnect callbacks. Do **not** switch these back to `is_active()`: that is a liveness flag
+which `CRoseClient`'s constructor raises eagerly, so it reads healthy on a link that never connected
+and stays healthy after a failed TLS handshake.
+
 ### Kubernetes Compatibility
 These endpoints are suitable for Liveness and Readiness probes:
 ```yaml
@@ -140,6 +153,134 @@ The servers can be configured using a `server.json` file. This file is automatic
 server is started and no `server.json` file exists. It's recommended to generate this file before
 continuing with the project setup. Simply start any of the servers to generate the file.
 
+`config/server.example.json` is a committed reference copy showing every key, including the `ssl`
+block described below. Note that the file is parsed as **strict JSON** — comments are not allowed.
+
+## TLS Certificates (Docker)
+
+The Docker images are built with `-DENABLE_SSL=ON`, and `ENABLE_SSL` is a **compile-time** switch
+with no runtime off-ramp: a TLS build refuses to `listen()` without a usable certificate and key, so
+the login, character and map servers will not start at all until one exists.
+
+The compose stack provisions one from Let's Encrypt with a `certbot` service, using a **DNS-01**
+challenge — the game protocol is a custom binary one and there is no web server in the stack to
+answer an HTTP-01 challenge.
+
+### Setup
+
+1. Fill in the ACME settings in `.env`:
+
+   ```
+   ACME_DOMAIN=rose.example.com
+   ACME_EMAIL=you@example.com
+   ACME_STAGING=1
+   ACME_DNS_PLUGIN=cloudflare
+   ACME_DNS_IMAGE=certbot/dns-cloudflare:latest
+   ```
+
+   `ACME_DOMAIN` accepts several space-separated names; they land on one certificate as SANs and the
+   first names the lineage.
+
+2. Create the DNS credentials:
+
+   ```sh
+   cp secrets/dns.ini.example secrets/dns.ini
+   chmod 600 secrets/dns.ini      # certbot rejects a group/world-readable file
+   ```
+
+   For Cloudflare this is a scoped API token with `Zone / DNS / Edit` on the one zone — not the
+   global API key. To use a different provider, change `ACME_DNS_PLUGIN` and `ACME_DNS_IMAGE`
+   together; any `certbot/dns-*` image works. Route53 takes no credentials file — delete
+   `secrets/dns.ini` and put the `AWS_*` variables in `.env` instead.
+
+3. Set `ssl.sniHostname` in `config/server.json` to match the first name in `ACME_DOMAIN`. This is
+   required, not cosmetic: the inter-server (ISC) links dial the compose service names `login` and
+   `character`, which no Let's Encrypt certificate covers, so peer verification rejects every
+   inter-server handshake without the override. The `certificateChainFile` and `privateKeyFile`
+   paths need no editing — they point at the fixed location the certbot service publishes to.
+
+4. Bring the stack up. `certbot` obtains the certificate first; the game servers gate on its
+   healthcheck, which waits for both PEM files to appear.
+
+   ```sh
+   docker compose up -d
+   docker compose logs -f certbot
+   ```
+
+5. Once a staging certificate issues cleanly, switch to production:
+
+   ```sh
+   # blank ACME_STAGING in .env, then discard the staging lineage
+   docker compose exec certbot rm -rf /etc/letsencrypt/live /etc/letsencrypt/archive /etc/letsencrypt/renewal
+   docker compose restart certbot
+   ```
+
+   Staging is the default because Let's Encrypt production enforces a hard limit of five failures per
+   account per hostname per hour, and a misconfiguration burns through it quickly.
+
+### Renewal
+
+The certbot container checks for renewal every `ACME_RENEW_INTERVAL` (default 12h). Because the
+servers load the certificate once while building the SSL context at listener setup, and there is no
+reload path (no SIGHUP handler), a renewal **restarts `osirose-login`, `osirose-character` and
+`osirose-map`** in that order via its deploy hook. Verify the whole path without waiting 60 days:
+
+```sh
+docker compose exec certbot certbot renew --dry-run
+```
+
+> **Security note:** the certbot service mounts `/var/run/docker.sock` so that its deploy hook can
+> restart the game containers. That grants it root-equivalent control of the host. To avoid it, put
+> `tecnativa/docker-socket-proxy` in front of the socket with only `CONTAINERS=1 POST=1`, or drop
+> the mount and restart the stack from the host instead. `secrets/dns.ini` also holds a live DNS API
+> token — scope it to the single zone and keep it out of version control.
+
+### Ports
+
+Clients connect to the node server, the only service with published ports (`29000`, `29100`,
+`29200`); it checks their frames and passes them to login, character and map, which reach each
+other and the node by name on the compose network. The ISC ports (`29010`, `29110`) are
+server-to-server only.
+
+To develop against login, character and map directly, without the node, add the direct override:
+
+```sh
+COMPOSE_FILE=docker-compose.yml:docker/direct/compose.direct.yml docker compose up -d
+```
+
+## Auto-Recovery (Docker)
+
+Docker marks a container unhealthy but never restarts it, and `depends_on: service_healthy` only
+gates startup — so the stack runs an `autoheal` service that restarts any container labelled
+`autoheal=true` once its health check fails. Login, character, map and the node carry that label.
+
+```sh
+docker compose logs -f autoheal      # watch restarts as they happen
+```
+
+Tunables live in the `autoheal` service: `AUTOHEAL_INTERVAL` (poll seconds),
+`AUTOHEAL_START_PERIOD` (grace period after autoheal itself starts), and
+`AUTOHEAL_DEFAULT_STOP_TIMEOUT`. That last one matters because MapServer does not act on `SIGTERM`
+— it has to be `SIGKILL`ed, so every restart costs the full timeout.
+
+Note the deliberate cascade: character aborts at startup if it cannot reach login's ISC port, and
+map aborts if it cannot reach character. If login stays down, the servers below it will restart in a
+loop until it returns. That is intended — a TLS build cannot serve without those links, so failing
+loudly beats running in a half-dead state.
+
+## Smoke Test (Docker)
+
+`docker/smoke/smoke.sh` builds the images and starts this compose stack with test settings
+(`docker/smoke/compose.smoke.yml`, `smoke.env`, a self-signed certificate, the test fixture's
+`srv_data`). `SmokeBot` then logs in with a token from `LoginServer --make_token`, creates or picks
+a character, enters the map and checks that an emote comes back. The stack and its volumes are
+removed afterwards. It needs Docker Compose 2.24.4 or newer and `jq`; CI runs it as the `smoke`
+job. It only checks that the servers come up and let a client in. The image build runs 4 compile
+jobs (`SMOKE_BUILD_JOBS` to change it).
+
+> **Security note:** autoheal mounts `/var/run/docker.sock`, the same root-equivalent exposure
+> described for certbot above. The same `docker-socket-proxy` hardening applies to both.
+
 ## Client Setup
 
 The server is designed to work with the assets from the `ROSE_112_112NA` client. Using different
@@ -167,15 +308,15 @@ as `trose.exe`. Then, the game can be launched by double clicking this file.
 The server requires a [MySQL](https://mysql.com/) (or [MariaDB](https://mariadb.com/)) database server.
 
 To setup the database, first create a new database (e.g. `osirose`). You will then need to execute the
-`Database/osirose.sql` script to generate the database schema and the `Database/item_db.sql` to
-populate the item database. This can be done using a database tool or from the command line like so:
+`schema/migrations/01-osirose.sql` script to generate the database schema. This can be done using a
+database tool or from the command line like so:
 ```cmd
-  mysql -u<user> -p<password> <database_name> < Database/osirose.sql
-  mysql -u<user> -p<password> <database_name> < Database/item_db.sql
+  mysql -u<user> -p<password> <database_name> < schema/migrations/01-osirose.sql
 ```
 
-**NOTE**: The item table was generated using client v112_112na. If you are using a different client,
-please generate your own table to match the information you need.
+A database made before an update of the server is brought up to date with `schema/migrate.sh`
+(Docker runs it before the servers start); the servers refuse to start until it is. See
+[schema/database.md](schema/database.md).
 
 After setting up the database, two special users need to be created for the login and character
 servers. They can be created by executing the following SQL commands:
@@ -229,6 +370,42 @@ To enable it modify `server.json` to enable `createAccountOnFail`:
       ...
   },
 ```
+
+### Login tokens
+
+Clients that log in with a one-time token (`_otp` on the client's command line) instead of a
+password get it from the login server:
+
+```sh
+  ./LoginServer --make_token admin --token_minutes 10
+```
+
+It prints the token and exits. The token logs in once, within the given minutes (default 10),
+then serves that session's joins to the char and map servers. Making a new one drops the
+account's unused tokens. Only a hash of each token is stored, in `login_tokens`.
+
+## GM Commands
+
+Chat lines starting with `/` are GM commands for accounts whose `accounts.access` reaches the
+command's level (players 1, support 100, GMs 200, admins 300); `/help` lists yours. The built-in
+levels are in `src/map/src/gm/commands.cpp`; `mapServer.gmCommandLevels` in `server.json` changes
+any of them by name, e.g. `[{"command": "/item", "level": 100}, {"command": "/set other", "level": 250}]`.
+A name that is no command is logged as a warning at start.
+
+`/kick`, `/mute`, `/unmute`, `/goto` and `/summon` reach a player on any map: when the player is
+not on the GM's, the map asks the character server, which passes the request (`ISC_GM`) to the
+player's map, and that map answers the GM. A mute lasts across logins (`characters.muted_until`).
+
+## Game Data
+
+The map server reads items from the JSON export of
+[rose_data_converter](https://github.com/dev-osrose/rose_data_converter), made from your own client's
+files. Point `mapServer.dataDir` in `server.json` at the export's `srv_data` folder (default
+`srv_data`, next to the server). The server does not start without its `item_db.json`.
+The character server reads the races' starting stats from the same export's `init_avatar.json`
+(`charServer.dataDir`, default `srv_data`); without it new characters start with 10 in every stat.
+With Docker, set `SRV_DATA_DIR` in `.env` to that folder; it is mounted read-only into the map and
+character containers.
 
 ## Contributing
 

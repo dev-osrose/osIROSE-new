@@ -18,6 +18,7 @@
 #include "cnetwork_asio.h"
 #include "config.h"
 #include "connection.h"
+#include "schema_version.h"
 #include "crash_report.h"
 #include "network_thread_pool.h"
 #include "packetfactory.h"
@@ -170,8 +171,8 @@ int main(int argc, char* argv[]) {
     ParseCommandLine(argc, argv);
 
     Core::Config& config = Core::Config::getInstance();
-    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "MapServer");
-    crash_reporter.set_url(config.serverData().crash_report_url);
+    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "MapServer",
+                                     config.serverData().crash_report_url);
 
     auto console = Core::CLog::GetLogger(Core::log_type::GENERAL);
     if (auto log = console.lock()) log->info("Starting up server...");
@@ -200,12 +201,17 @@ int main(int argc, char* argv[]) {
           std::bind(Core::mysqlFactory, config.database().user, config.database().password,
                                  config.database().database, config.database().host, config.database().port));
 
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
+
     MapManager app(config.mapServer().mapId);
 
     Core::HealthServer healthServer;
-    // We don't have easy access to internal servers of MapManager without changing it,
-    // but we can check if MapManager itself is somewhat active if we had a method.
-    // For now, let's at least check DB.
+    healthServer.addCheck([&app]() {
+      return std::make_pair(app.are_maps_listening(), "One or more map listeners are not active");
+    });
+    healthServer.addCheck([&app]() {
+      return std::make_pair(app.is_isc_connected(), "ISC Client (to Char Server) is not connected");
+    });
     healthServer.addCheck([]() {
       try {
         auto conn = Core::connectionPool.getConnection<Core::Osirose>();

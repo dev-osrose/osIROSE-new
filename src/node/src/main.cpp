@@ -27,6 +27,7 @@
 
 #include "connection.h"
 #include "health_server.h"
+#include "rose_ssl_config.h"
 
 
 namespace {
@@ -244,8 +245,8 @@ int main(int argc, char* argv[]) {
     ParseCommandLine(argc, argv);
 
     Core::Config& config = Core::Config::getInstance();
-    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "NodeServer");
-    crash_reporter.set_url(config.serverData().crash_report_url);
+    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "NodeServer",
+                                     config.serverData().crash_report_url);
 
     auto console = Core::CLog::GetLogger(Core::log_type::GENERAL);
     if(auto log = console.lock())
@@ -271,70 +272,69 @@ int main(int argc, char* argv[]) {
       config.serverData().externalIp = ip_addr;
     }
 
-    sqlpp::sqlite3::connection_config db_config;
-    db_config.path_to_database = ":memory:";
-    db_config.flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    NodeSessions::open_in_memory(config.nodeServer().logLevel <= spdlog::level::level_enum::debug);
 
-    if(config.nodeServer().logLevel <= spdlog::level::level_enum::debug)
-      db_config.debug = true;
-
-    connectionPoolMem.addConnector<NodeDB>([&db_config]() { return std::make_unique<sqlpp::sqlite3::connection>(db_config); });
+    // The servers live in their own scope so they are destroyed *before*
+    // DeleteInstance() below. They hold a raw pointer to the thread pool and
+    // were constructed against the io_context it owns, so destroying them after
+    // the pool is a use-after-free in ~CNetwork_Asio.
     {
-      auto conn = connectionPoolMem.getConnection<NodeDB>();
-      NodeSessionsTable table{};
-      conn->execute(R"(CREATE TABLE sessions (
-  		  id int(10) NOT NULL,
-  		  name varchar(64) DEFAULT NULL,
-        state int(2) NOT NULL DEFAULT 0,
-        charip varchar(20) DEFAULT NULL,
-        charport int(20) DEFAULT NULL,
-        worldip varchar(20) DEFAULT NULL,
-        worldport int(20) DEFAULT NULL,
-        PRIMARY KEY (`id`)
-  		))");
+      NodeGate gate;
+      NodeServer loginServer(gate);
+      NodeServer charServer(gate);
+      NodeServer mapServer(gate);
 
-  		// Clear the table everything
-  		conn(sqlpp::remove_from(table).unconditionally());
-    }
-
-    NodeServer loginServer;
-    NodeServer charServer;
-    NodeServer mapServer;
-
-    loginServer.init(config.serverData().listenIp, config.loginServer().clientPort);
-    loginServer.listen();
-
-    charServer.init(config.serverData().listenIp, config.charServer().clientPort);
-    charServer.listen();
-
-    mapServer.init(config.serverData().listenIp, config.mapServer().clientPort);
-    mapServer.listen();
-
-    Core::HealthServer healthServer;
-    healthServer.addCheck([&loginServer]() {
-      return std::make_pair(loginServer.is_active(), "Login TCP server is not active");
-    });
-    healthServer.addCheck([&charServer]() {
-      return std::make_pair(charServer.is_active(), "Char TCP server is not active");
-    });
-    healthServer.addCheck([&mapServer]() {
-      return std::make_pair(mapServer.is_active(), "Map TCP server is not active");
-    });
-    healthServer.start(config.nodeServer().healthPort);
-
-    while (loginServer.is_active()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-      if(gSignalStatus != 0) {
-        healthServer.setUnhealthy("Service shutting down");
-        loginServer.shutdown(true);
-        charServer.shutdown(true);
-        mapServer.shutdown(true);
+      loginServer.init(config.serverData().listenIp, config.loginServer().clientPort);
+      if (!RoseCommon::ApplySslServerConfig(loginServer, config, "node login")) return 1;
+      if (!loginServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the login port. Aborting.");
+        return 1;
       }
-    }
 
-    if(auto log = console.lock())
-      log->info( "Server shutting down..." );
+      charServer.init(config.serverData().listenIp, config.charServer().clientPort);
+      if (!RoseCommon::ApplySslServerConfig(charServer, config, "node char")) return 1;
+      if (!charServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the char port. Aborting.");
+        return 1;
+      }
+
+      mapServer.init(config.serverData().listenIp, config.mapServer().clientPort);
+      if (!RoseCommon::ApplySslServerConfig(mapServer, config, "node map")) return 1;
+      if (!mapServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the map port. Aborting.");
+        return 1;
+      }
+
+      Core::HealthServer healthServer;
+      healthServer.addCheck([&loginServer]() {
+        return std::make_pair(loginServer.is_active(), "Login TCP server is not active");
+      });
+      healthServer.addCheck([&charServer]() {
+        return std::make_pair(charServer.is_active(), "Char TCP server is not active");
+      });
+      healthServer.addCheck([&mapServer]() {
+        return std::make_pair(mapServer.is_active(), "Map TCP server is not active");
+      });
+      healthServer.start(config.nodeServer().healthPort);
+
+      while (loginServer.is_active()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        if(gSignalStatus != 0) {
+          healthServer.setUnhealthy("Service shutting down");
+          loginServer.shutdown(true);
+          charServer.shutdown(true);
+          mapServer.shutdown(true);
+        }
+      }
+
+      if(auto log = console.lock())
+        log->info( "Server shutting down..." );
+    }   // servers destroyed here, while the io_context is still alive
+
     Core::NetworkThreadPool::DeleteInstance();
     spdlog::shutdown();
     spdlog::drop_all();

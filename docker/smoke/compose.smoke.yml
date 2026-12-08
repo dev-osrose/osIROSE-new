@@ -1,0 +1,47 @@
+# Laid over docker-compose.yml by smoke.sh: the same services, but test
+# settings (smoke.env), a throwaway certificate instead of Let's Encrypt, and
+# the config smoke.sh writes. Needs Docker Compose 2.24.4+ (!reset, !override).
+services:
+  mariadb:
+    env_file: !override [docker/smoke/smoke.env]
+
+  # A self-signed certificate in the certs volume instead of an ACME issue;
+  # the servers check it against itself (caFile) by this name (sniHostname).
+  certbot:
+    build: !reset null
+    image: alpine:3.22
+    env_file: !reset []
+    volumes: !override
+      - certs:/certs
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        apk add -q --no-cache openssl &&
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=osirose-smoke
+        -addext subjectAltName=DNS:osirose-smoke -keyout /certs/privkey.pem -out /certs/fullchain.pem &&
+        exec sleep infinity
+
+  login:
+    image: osirose-smoke-login
+    env_file: !override [docker/smoke/smoke.env]
+    volumes:
+      - ./docker/smoke/work/server.json:/app/bin/server.json:ro
+
+  character:
+    image: osirose-smoke-character
+    env_file: !override [docker/smoke/smoke.env]
+    volumes:
+      - ./docker/smoke/work/server.json:/app/bin/server.json:ro
+
+  map:
+    image: osirose-smoke-map
+    env_file: !override [docker/smoke/smoke.env]
+    volumes:
+      - ./docker/smoke/work/server.json:/app/bin/server.json:ro
+
+  node:
+    image: osirose-smoke-node
+    env_file: !override [docker/smoke/smoke.env]
+    volumes:
+      - ./docker/smoke/work/server.json:/app/bin/server.json:ro

@@ -1,20 +1,13 @@
 # -------- base --------
-FROM ubuntu:24.04 AS base
+# 26.04 LTS ships gcc 15.2 (sqlpp23 needs >= 14.2 for C++23) and cmake 4.2
+# (we need >= 3.31), so no third-party apt repo is required for either.
+FROM ubuntu:26.04 AS base
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    gpg \
-    wget \
-    && rm -rf /var/lib/apt/lists/* \
-    && test -f /usr/share/doc/kitware-archive-keyring/copyright || wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null | gpg --dearmor - | tee /usr/share/keyrings/kitware-archive-keyring.gpg >/dev/null \
-    && echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ noble main' | tee /etc/apt/sources.list.d/kitware.list >/dev/null \
-    && apt-get update \
-    && test -f /usr/share/doc/kitware-archive-keyring/copyright || rm /usr/share/keyrings/kitware-archive-keyring.gpg \
-    && apt-get install -y --no-install-recommends kitware-archive-keyring \
-    && apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     ninja-build \
@@ -23,6 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libreadline-dev \
     libmariadb-dev \
     libsqlite3-dev \
+    libssl-dev \
     python3-pyparsing \
     curl \
     && rm -rf /var/lib/apt/lists/* \
@@ -36,16 +30,20 @@ WORKDIR /app
 FROM base AS builder
 
 ARG BUILD_TYPE=Release
+# Parallel compile jobs; empty for one per CPU.
+ARG BUILD_JOBS=
 
 COPY . .
 
 RUN cmake -B build -G Ninja \
-    -DCMAKE_BUILD_TYPE=${BUILD_TYPE}
+    -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
+    -DENABLE_SSL:BOOL=ON \
+    -DWITH_CRASH_REPORTS:BOOL=ON
 
-RUN cmake --build build
+RUN cmake --build build ${BUILD_JOBS:+-j$BUILD_JOBS}
 
 # -------- runtime --------
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -53,8 +51,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 \
     libmariadb3 \
     libsqlite3-0 \
-    libreadline8 \
+    libreadline8t64 \
     ca-certificates \
+    openssl \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

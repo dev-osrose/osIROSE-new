@@ -19,16 +19,22 @@
 #include "config.h"
 #include "platform_defines.h"
 
-NodeServer::NodeServer(bool _isc) : CRoseServer(_isc), client_count_(0), server_count_(0) {
-}
+NodeServer::NodeServer(NodeGate& gate) : CRoseServer(false), client_count_(0), server_count_(0), gate_(gate) {}
 
 NodeServer::~NodeServer() { socket_->shutdown(true); }
 
 void NodeServer::OnAccepted(std::unique_ptr<Core::INetwork> _sock) {
   std::string _address = _sock->get_address();
+  const auto& limits = Core::Config::getInstance().nodeServer();
+  if (!Node::admit(gate_.admission, _address, limits.maxConnections, limits.maxConnectionsPerAddress)) {
+    logger_->warn("Refused a connection from {}: too many open", _address);
+    _sock->shutdown(true);
+    return;
+  }
 
-  std::lock_guard<std::mutex> lock(isc_list_mutex_);
-  std::shared_ptr<NodeClient> nClient = std::make_shared<NodeClient>(std::move(_sock));
+  std::lock_guard<std::mutex> lock(client_list_mutex_);
+  std::shared_ptr<NodeClient> nClient = std::make_shared<NodeClient>(std::move(_sock), gate_);
+  nClient->admitted(_address);
   nClient->set_id(server_count_++);
   nClient->set_update_time(Core::Time::GetTickCount());
   nClient->set_active(true);

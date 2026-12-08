@@ -18,6 +18,7 @@
 #include "config.h"
 #include "version.h"
 #include "connection.h"
+#include "schema_version.h"
 #include "network_thread_pool.h"
 #include "cnetwork_asio.h"
 #include "crash_report.h"
@@ -27,6 +28,8 @@
 #include "ccharserver.h"
 #include "ccharisc.h"
 #include "health_server.h"
+#include "isc_packets.h"
+#include "rose_ssl_config.h"
 
 namespace {
 void DisplayTitle()
@@ -144,10 +147,13 @@ void ParseCommandLine(int argc, char** argv)
       config.serverData().autoConfigureUrl = options["url"].as<std::string>();
     }
 
+    // Only record the override here. The pool is created further down, once
+    // serverData().maxThreads holds its final value -- only the first
+    // GetInstance() sizes it, so creating it in this block left the configured
+    // maxThreads permanently ignored in favour of the default.
     if( options.count("max_threads") )
     {
       config.serverData().maxThreads = options["max_threads"].as<int>();
-      Core::NetworkThreadPool::GetInstance(config.serverData().maxThreads);
     }
 
     if( options.count("core_path") )
@@ -184,11 +190,12 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, [](int signal){ gSignalStatus = signal; });
     RoseCommon::register_recv_packets();
     RoseCommon::register_send_packets();
+    Char::register_isc_packets();
     ParseCommandLine(argc, argv);
 
     Core::Config& config = Core::Config::getInstance();
-    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "CharServer");
-    crash_reporter.set_url(config.serverData().crash_report_url);
+    Core::CrashReport crash_reporter(config.serverData().core_dump_path, "CharServer",
+                                     config.serverData().crash_report_url);
 
     auto console = Core::CLog::GetLogger(Core::log_type::GENERAL);
 
@@ -223,57 +230,94 @@ int main(int argc, char* argv[]) {
               config.database().host,
               config.database().port));
 
-    CCharServer iscServer(true);
-    CCharServer clientServer(false, &iscServer);
-    CCharISC* iscClient = new CCharISC(&iscServer, std::make_unique<Core::CNetwork_Asio>());
-    iscClient->init(config.charServer().loginIp, config.loginServer().iscPort);
-    iscClient->setLogin(true);
-    iscClient->connect();
-    iscClient->start_recv();
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
 
-    clientServer.init(config.serverData().listenIp, config.charServer().clientPort);
-    clientServer.listen();
-    clientServer.GetISCList().push_front(std::unique_ptr<RoseCommon::CRoseClient>(iscClient));
-
-    iscServer.init(config.serverData().iscListenIp, config.charServer().iscPort);
-    iscServer.listen();
-
-    Core::HealthServer healthServer;
-    healthServer.addCheck([&clientServer]() {
-      return std::make_pair(clientServer.is_active(), "Client TCP server is not active");
-    });
-    healthServer.addCheck([&iscServer]() {
-      return std::make_pair(iscServer.is_active(), "ISC TCP server is not active");
-    });
-    healthServer.addCheck([iscClient]() {
-      return std::make_pair(iscClient && iscClient->is_active(), "ISC Client (to Login Server) is not active");
-    });
-    healthServer.addCheck([]() {
-      try {
-        auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-        return std::make_pair(true, "");
-      } catch (...) {
-        return std::make_pair(false, "DB connection is down");
+    // The servers live in their own scope so they are destroyed *before*
+    // DeleteInstance() below. They hold a raw pointer to the thread pool and
+    // were constructed against the io_context it owns, so destroying them after
+    // the pool is a use-after-free in ~CNetwork_Asio.
+    {
+      CCharServer iscServer(true);
+      CCharServer clientServer(false, &iscServer);
+      CCharISC* iscClient = new CCharISC(&iscServer, std::make_unique<Core::CNetwork_Asio>());
+      iscClient->init(config.charServer().loginIp, config.loginServer().iscPort);
+      iscClient->setLogin(true);
+      if (!RoseCommon::ApplySslClientConfig(*iscClient, config, config.charServer().loginIp,
+                                            "char -> login ISC")) return 1;
+      // Not connect(): a read posted while the TLS handshake is still in
+      // flight aborts it. CRoseISC::onConnected() arms the read once the
+      // handshake has resolved, so there is no start_recv() call here.
+      if (!iscClient->connect_and_wait()) {
+        if(auto log = console.lock())
+          log->critical("Failed to establish the ISC connection to the login server. Aborting.");
+        return 1;
       }
-    });
-    healthServer.start(config.charServer().healthPort);
 
-    while (clientServer.is_active()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      //updateSessions();
-
-      if(gSignalStatus != 0) {
-        healthServer.setUnhealthy("Service shutting down");
-        iscClient->shutdown(true);
-        clientServer.shutdown(true);
-        iscServer.shutdown(true);
+      // New characters start with their race's stats.
+      clientServer.set_starting_stats(CharacterDb::load_starting_stats(config.charServer().dataDir));
+      if (auto log = console.lock()) {
+        if (clientServer.starting_stats().empty())
+          log->warn("No init_avatar.json in {}: new characters start with the table's stats",
+                    config.charServer().dataDir);
       }
-    }
+      clientServer.init(config.serverData().listenIp, config.charServer().clientPort);
+      if (!RoseCommon::ApplySslServerConfig(clientServer, config, "char client")) return 1;
+      if (!clientServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the client port. Aborting.");
+        return 1;
+      }
+      clientServer.GetISCList().push_front(std::unique_ptr<RoseCommon::CRoseClient>(iscClient));
 
-    std::this_thread::sleep_for(std::chrono::seconds(1)); // we sleep to let all of the other threads time to catch up
+      iscServer.init(config.serverData().iscListenIp, config.charServer().iscPort);
+      if (!RoseCommon::ApplySslServerConfig(iscServer, config, "char ISC")) return 1;
+      if (!iscServer.listen()) {
+        if(auto log = console.lock())
+          log->critical("Failed to listen on the ISC port. Aborting.");
+        return 1;
+      }
 
-    if(auto log = console.lock())
-      log->info( "Server shutting down..." );
+      Core::HealthServer healthServer;
+      healthServer.addCheck([&clientServer]() {
+        return std::make_pair(clientServer.is_active(), "Client TCP server is not active");
+      });
+      healthServer.addCheck([&iscServer]() {
+        return std::make_pair(iscServer.is_active(), "ISC TCP server is not active");
+      });
+      healthServer.addCheck([iscClient]() {
+        // is_connected(), not is_active(): the latter is raised by CRoseClient's
+        // constructor and so reports healthy on a link that never came up.
+        return std::make_pair(iscClient && iscClient->is_connected(),
+                              "ISC Client (to Login Server) is not connected");
+      });
+      healthServer.addCheck([]() {
+        try {
+          auto conn = Core::connectionPool.getConnection<Core::Osirose>();
+          return std::make_pair(true, "");
+        } catch (...) {
+          return std::make_pair(false, "DB connection is down");
+        }
+      });
+      healthServer.start(config.charServer().healthPort);
+
+      while (clientServer.is_active()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        //updateSessions();
+
+        if(gSignalStatus != 0) {
+          healthServer.setUnhealthy("Service shutting down");
+          iscClient->shutdown(true);
+          clientServer.shutdown(true);
+          iscServer.shutdown(true);
+        }
+      }
+
+      std::this_thread::sleep_for(std::chrono::seconds(1)); // we sleep to let all of the other threads time to catch up
+
+      if(auto log = console.lock())
+        log->info( "Server shutting down..." );
+    }   // servers destroyed here, while the io_context is still alive
+
     Core::NetworkThreadPool::DeleteInstance();
     spdlog::shutdown();
     spdlog::drop_all();

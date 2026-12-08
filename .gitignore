@@ -9,6 +9,15 @@
 *.sw*
 .vs/*
 .vscode/*
+.idea/*
+config/*
+!config/server.example.json
+build-*
+
+# TLS / ACME - real credentials and issued material never get committed.
+secrets/*
+!secrets/dns.ini.example
+*.pem
 
 # CMake files
 CMakeCache.txt
@@ -199,3 +208,6 @@ __pycache__
 /3rdparty/CMake
 3rdparty/lib64/
 3rdparty/lib/
+
+# Written by docker/smoke/smoke.sh
+docker/smoke/work/

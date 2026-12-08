@@ -152,6 +152,7 @@ bool CMapISC::serverRegister(RoseCommon::Packet::IscServerRegister&& P) {
 }
 
 void CMapISC::onConnected() {
+  CRoseISC::onConnected();  // marks the link connected for is_connected()
   Core::Config& config = Core::Config::getInstance();
   {
     auto packet = Packet::CliLoginReq::create(
@@ -198,14 +199,16 @@ void CMapISC::onConnected() {
 
 bool CMapISC::onShutdown() {
   logger_->trace("CMapISC::onDisconnected");
+  // Clears is_connected(); a successful reconnect below re-raises it through
+  // onConnected().
+  CRoseISC::onShutdown();
   bool result = true;
 
   if (is_active() == true) {
     if (get_type() == RoseCommon::Isc::ServerType::CHAR) {
-      if (socket_->reconnect() == true) {
-        logger_->info("Reconnected to character server.");
-        result = false;
-      }
+      if (!is_outbound()) return result;
+      reconnect_later("character server");
+      result = false;
     } else {
       auto packet = Packet::IscShutdown::create(get_type(), get_id());
       std::lock_guard<std::mutex> lock(server_->GetISCListMutex());

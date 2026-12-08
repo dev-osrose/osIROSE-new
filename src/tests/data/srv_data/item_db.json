@@ -1,0 +1,7 @@
+[
+  {"Id": 0, "Type": 1, "SubType": 0, "Name": null, "Description": null, "BasePrice": 0, "PriceRate": 0.0, "Weight": 0, "Bonuses": [], "GemBonuses": null, "Script": null},
+  {"Id": 2, "Type": 1, "SubType": 111, "Name": "Black Mask", "Description": "A black mask that covers half of the face.", "BasePrice": 950, "PriceRate": 10.0, "Weight": 1, "FieldModel": 247, "Requirements": [], "Bonuses": [{"Type": 14, "Value": 6}], "GemBonuses": null, "Script": null},
+  {"Id": 1, "Type": 5, "SubType": 151, "Name": "Leather Boots", "Description": null, "BasePrice": 150, "PriceRate": 10.0, "Weight": 4, "Defense": 2, "MovementSpeed": 70, "JemSlots": 0, "FieldModel": 1, "Requirements": [{"Type": 31, "Value": 3}], "Script": null},
+  {"Id": 1, "Type": 8, "SubType": 211, "Name": "Wooden Sword", "Description": "A sword made of wood which you can get anywhere.", "Weight": 10, "Range": 150, "Attack": 7, "AttackSpeed": 9, "JemSlots": 1, "FieldModel": 301, "Script": null},
+  {"Id": 1, "Type": 10, "SubType": 311, "Name": "Health Vial (S)", "Description": "Potion that slowly restores HP.", "BasePrice": 240, "PriceRate": 1.0, "Weight": 1, "FieldModel": 110, "Script": ""}
+]

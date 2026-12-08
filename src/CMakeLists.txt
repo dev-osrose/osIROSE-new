@@ -1,10 +1,13 @@
+if(MSVC)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_SOURCE_DIR}/cmake/platform/win32/windows_first.h>")
+endif()
+
 
 if( DISABLE_CRYPT )
   add_compiler_flags(-DDISABLE_CRYPT)
 endif()
 
 include_directories(
-  SYSTEM ${ASIO_INCLUDE_DIR}
   SYSTEM ${CMAKE_THIRD_PARTY_INCLUDE_DIR}
   SYSTEM ${spdlog_SOURCE_DIR}/include
   SYSTEM ${sol2_SOURCE_DIR}/include
@@ -48,6 +51,9 @@ add_subdirectory(node)
 add_subdirectory(login)
 add_subdirectory(char)
 add_subdirectory(map)
+if(ENABLE_SSL)
+  add_subdirectory(smoke) # a TLS client
+endif()
 
 if(BUILD_TOOLS)
   add_subdirectory(bot)

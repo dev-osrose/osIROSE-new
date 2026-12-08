@@ -20,6 +20,8 @@
 #include "isccommon.h"
 #include "isc_server_register.h"
 #include "cli_login_req.h"
+#include "account_auth.h"
+#include "password_check.h"
 #include "connection.h"
 #include "connectionpool.h"
 #include "croseserver.h"
@@ -79,12 +81,24 @@ void CLoginClient::sendLoginReply(SrvLoginReply::LoginResult Result) {
   send(packet);
 }
 
-bool CLoginClient::userLogin(CliLoginReq&& P) {
+bool CLoginClient::userLoginToken(CliLoginTokenReq&& P) {
+  std::string client_token = P.get_token();
+  return userLogin(eAUTH_TYPE::TOKEN, client_token);
+}
+
+bool CLoginClient::userLoginPassword(CliLoginReq&& P) {
+  username_ = P.get_username();
+  std::string password = P.get_password();
+  return userLogin(eAUTH_TYPE::PASSWORD, password);
+}
+
+bool CLoginClient::userLogin(eAUTH_TYPE AuthType, std::string authString) {
   if (login_state_ != eSTATE::DEFAULT) {
     logger_->warn("Client {} is attempting to login when already logged in.",
                   get_id());
     return true;
   }
+
   uint32_t serverCount = 0;
 
   server_->GetISCListMutex().lock();
@@ -100,27 +114,31 @@ bool CLoginClient::userLogin(CliLoginReq&& P) {
     sendLoginReply(SrvLoginReply::FAILED);
     return true;
   }
-
-  username_ = Core::escapeData(P.get_username());
-  std::string clientpass = Core::escapeData(P.get_password());
   
-  set_name(username_);
-
-  logger_->debug("Client sent '{}' as the password", clientpass);
-
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::AccountTable table{};
   Core::SessionTable session{};
   try {
-    const auto res = conn(sqlpp::select(table.id, table.password, table.access, table.active, table.online, table.loginCount)
-              .from(table).where(table.accountType == "user" and table.username == username_
-                  and table.password == sqlpp::verbatim<sqlpp::varchar>(fmt::format("SHA2(CONCAT('{}', salt), 256)", clientpass))));
+    std::optional<uint32_t> account;
+    if (AuthType == eAUTH_TYPE::TOKEN) {
+      account = Core::claim_login_token(conn.get(), authString);
+    } else {
+      const auto res = conn(sqlpp::select(table.id).from(table).where(
+          table.accountType == "user" and table.username == username_ and
+          Core::password_matches(table.password, table.salt, authString)));
+      if (!res.empty()) account = res.front().id;
+    }
+    const auto res = conn(sqlpp::select(table.id, table.username, table.access, table.online, table.loginCount)
+                              .from(table)
+                              .where(table.accountType == "user" and table.id == account.value_or(0)));
 
         if (!res.empty()) {
             const auto &row = res.front();
+            username_ = std::string{row.username.value_or("")};
+            set_name(username_);
             const auto ses = conn(sqlpp::select(session.id).from(session).where(session.userid == row.id));
-            if (!row.access.is_null())
-                access_rights_ = row.access;
+            if (row.access.has_value())
+                access_rights_ = *row.access;
 
             if (access_rights_ < 1) {
                 // Banned
@@ -128,21 +146,22 @@ bool CLoginClient::userLogin(CliLoginReq&& P) {
                 return false;
             }
 
-            if (!row.online && ses.empty()) {
+            if (!row.online.value_or(0) && ses.empty()) {
                 // Okay to login!!
                 userid_ = row.id;
                 session_id_ = std::time(nullptr);
                 conn(sqlpp::update(table).set(table.online = 1,
-                                              table.loginCount = row.loginCount + 1,
+                                              table.loginCount = row.loginCount.value_or(0) + 1,
                                               table.lastip = get_address(),
                                               table.lasttime = std::chrono::system_clock::now())
                      .where(table.id == userid_));
-                this->set_name(username_);
                 sendLoginReply(SrvLoginReply::OK);
             } else {
                 // Online already
                 sendLoginReply(SrvLoginReply::ALREADY_LOGGEDIN);
             }
+        } else if (AuthType == eAUTH_TYPE::TOKEN) {
+            sendLoginReply(SrvLoginReply::INVALID_PASSWORD);
         } else {
             if (!conn(sqlpp::select(table.id).from(table).where(table.username == username_)).empty())
                 sendLoginReply(SrvLoginReply::INVALID_PASSWORD);
@@ -151,8 +170,7 @@ bool CLoginClient::userLogin(CliLoginReq&& P) {
                 auto& config = Core::Config::getInstance();
                 if (config.loginServer().createAccountOnFail) {
                   logger_->debug("Creating account");
-                    std::string query = fmt::format("CALL create_account('{}', '{}');", username_, clientpass);
-                    conn->execute(query);
+                    Core::create_account(conn.get(), username_, authString);
                 }
                 sendLoginReply(SrvLoginReply::UNKNOWN_ACCOUNT);
             }
@@ -255,17 +273,14 @@ bool CLoginClient::handlePacket(uint8_t* _buffer) {
   logger_->trace("CLoginClient::handlePacket start");
   switch (CRosePacket::type(_buffer)) {
     case ePacketType::PAKCS_CHANNEL_LIST_REQ:
-      return channelList(
-          CliChannelListReq::create(_buffer));
+      return channelList(CliChannelListReq::create(_buffer));
     case ePacketType::PAKCS_SRV_SELECT_REQ:
-      return serverSelect(
-          CliSrvSelectReq::create(_buffer));
+      return serverSelect(CliSrvSelectReq::create(_buffer));
     case ePacketType::PAKCS_LOGIN_REQ:
-      return userLogin(CliLoginReq::create(_buffer));
-
+      return userLoginPassword(CliLoginReq::create(_buffer));
+    case ePacketType::PAKCS_LOGIN_TOKEN_REQ:
+      return userLoginToken(CliLoginTokenReq::create(_buffer));
     default:
       return CRoseClient::handlePacket(_buffer);
   }
-  logger_->trace("CLoginClient::handlePacket end");
-  return true;
 }

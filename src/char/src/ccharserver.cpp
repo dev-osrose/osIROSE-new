@@ -22,7 +22,15 @@
 #include "isc_client_status.h"
 #include "logconsole.h"
 
-#include "srv_party_member.h"
+#include "chat_requests.h"
+#include "chatroom_requests.h"
+#include "clan_requests.h"
+#include "clan_packets.h"
+#include "clans_db.h"
+#include "friends_db.h"
+#include "memo_requests.h"
+#include "messenger_requests.h"
+#include "party_requests.h"
 
 #include <algorithm>
 
@@ -37,8 +45,10 @@ void update_status(const Packet::IscClientStatus& packet, CCharServer& server, U
         "AFK",
         "INVISIBLE"
     };
-    logger->debug("Char {} now has status {}", user.get_name(), status[packet.get_status()]);
+    const auto index = static_cast<size_t>(packet.get_status());
+    logger->debug("Char {} now has status {}", user.get_name(), index < std::size(status) ? status[index] : "unknown");
     const bool isSwitching = user.get_status() == User::Status::SWITCHING ? true : false;
+    const bool login = user.get_status() == User::Status::CONNECTING;
     user.set_status(packet.get_status());
     // we update the id every client on the map refers to when talking about this character. (this is different from the charId)
     user.set_entityId(packet.get_entityMapId());
@@ -53,6 +63,21 @@ void update_status(const Packet::IscClientStatus& packet, CCharServer& server, U
             return;
         }
         user.set_mapId(charRes.front().map);
+    }
+    if (user.get_status() == User::Status::CONNECTED) {
+        // On a map (logged in or moved): its party knows where.
+        Parties::Out out;
+        server.parties().enter(user.get_charId(),
+                               {user.get_name(), user.get_level(), user.get_mapId(), user.get_entityId(), true},
+                               login, out);
+        server.send(out);
+        if (login) {
+            Messenger::Out told;
+            server.messenger().online(user.get_charId(), user.get_name(), told);
+            server.send(std::move(told));
+            Char::tell_memo_count(server, user);
+            Char::clan_member(server, user);
+        }
     } else if (user.get_status() == User::Status::DISCONNECTED) {
         server.unload_user(user.get_charId());
     }
@@ -60,8 +85,23 @@ void update_status(const Packet::IscClientStatus& packet, CCharServer& server, U
 
 CCharServer::CCharServer(bool _isc, CCharServer *server) : CRoseServer(_isc), client_count_(0), server_count_(0), iscServer_(server) {
     register_dispatcher(std::function{update_status});
-    register_dispatcher(std::function{party_request});
-    register_dispatcher(std::function{party_reply});
+    register_dispatcher(std::function{Char::party_request});
+    register_dispatcher(std::function{Char::party_reply});
+    register_dispatcher(std::function{Char::party_rule});
+    register_dispatcher(std::function{Char::party_chat});
+    register_dispatcher(std::function{Char::party_event});
+    register_dispatcher(std::function{Char::whisper});
+    register_dispatcher(std::function{Char::messenger});
+    register_dispatcher(std::function{Char::messenger_chat});
+    register_dispatcher(std::function{Char::memo});
+    register_dispatcher(std::function{Char::clan_command});
+    register_dispatcher(std::function{Char::clan_chat});
+    register_dispatcher(std::function{Char::clan_mark_set});
+    register_dispatcher(std::function{Char::clan_mark_req});
+    register_dispatcher(std::function{Char::clan_mark_time});
+    register_dispatcher(std::function{Char::clan_adjust});
+    register_dispatcher(std::function{Char::chatroom});
+    register_dispatcher(std::function{Char::chatroom_message});
 
     reactor_thread = std::thread([this]() {
         for (auto [res, task] = work_queue.pop_front(); res;) {
@@ -97,24 +137,31 @@ void CCharServer::OnAccepted(std::unique_ptr<Core::INetwork> _sock) {
                        _address.c_str());
       client_list_.push_front(std::move(nClient));
     } else {
-      std::lock_guard<std::mutex> lock(isc_list_mutex_);
       std::shared_ptr<CCharISC> nClient = std::make_shared<CCharISC>(this, std::move(_sock));
-      nClient->set_id(server_count_++);
       nClient->set_update_time( Core::Time::GetTickCount() );
       nClient->set_active(true);
-      nClient->start_recv();
       logger_->info( "Server connected from: {}", _address.c_str() );
-      isc_list_.push_front(std::move(nClient));
+      // Listed before the first read: its ISC_SERVER_REGISTER can come at
+      // once, and register_maps looks it up in the list.
+      {
+        std::lock_guard<std::mutex> lock(isc_list_mutex_);
+        nClient->set_id(server_count_++);
+        isc_list_.push_front(nClient);
+      }
+      nClient->start_recv();
     }
   //}
 }
 
 void CCharServer::register_maps(CCharISC* isc, const std::vector<uint16_t>& maps) {
     std::shared_ptr<RoseCommon::CRoseClient> ptr;
-    for (const auto& p : isc_list_) {
-        if (p.get() == isc) {
-            ptr = p;
-            break;
+    {
+        std::lock_guard<std::mutex> lock(isc_list_mutex_);
+        for (const auto& p : isc_list_) {
+            if (p.get() == isc) {
+                ptr = p;
+                break;
+            }
         }
     }
     if (!ptr) {
@@ -185,16 +232,16 @@ void CCharServer::send_map(uint16_t map, const RoseCommon::CRosePacket& p) {
     }
 }
 
-void CCharServer::send_char(uint32_t character, RoseCommon::CRosePacket&& packet) {
+void CCharServer::send_char(uint32_t character, const RoseCommon::CRosePacket& packet) {
     const auto user = get_user(character);
     if (!user) {
         logger_->error("User {} not found!", character);
         return;
     }
-    send_char(*user.value(), std::move(packet));
+    send_char(*user.value(), packet);
 }
 
-void CCharServer::send_char(const User& user, RoseCommon::CRosePacket&& p) {
+void CCharServer::send_char(const User& user, const RoseCommon::CRosePacket& p) {
     /*if (auto client = user.get_client().lock(); client) {
         client->send_packet(packet);
     }*/
@@ -208,13 +255,80 @@ void CCharServer::send_char(const User& user, RoseCommon::CRosePacket&& p) {
     }
 }
 
-void CCharServer::send_char(const std::string& character, RoseCommon::CRosePacket&& packet) {
+void CCharServer::send_char(const std::string& character, const RoseCommon::CRosePacket& packet) {
     const auto user = get_user(character);
     if (!user) {
         logger_->error("User {} not found!", character);
         return;
     }
-    send_char(*user.value(), std::move(packet));
+    send_char(*user.value(), packet);
+}
+
+void CCharServer::send(const Parties::Out& out) {
+    for (const auto& [to, packet] : out) send_char(to, *packet);
+}
+
+void CCharServer::send(Messenger::Out&& out) {
+    while (!out.sends.empty() || !out.effects.empty()) {
+        for (const auto& [to, packet] : out.sends) send_world(to, *packet);
+        const auto effects = std::move(out.effects);
+        out = {};
+        try {
+            auto conn = Core::connectionPool.getConnection<Core::Osirose>();
+            for (const auto& effect : effects) {
+                if (effect.kind == Messenger::Effect::Kind::Load) {
+                    messenger_.loaded(effect.a, FriendsDb::load(conn.get(), effect.a), out);
+                } else {
+                    FriendsDb::apply(conn.get(), effect);
+                }
+            }
+        } catch (const std::exception& e) {
+            logger_->error("Friends list database error: {}", e.what());
+        }
+    }
+}
+
+void CCharServer::send_world(uint32_t charId, const RoseCommon::CRosePacket& packet) {
+    const auto user = get_user(charId);
+    if (const auto client = user ? (*user)->get_client().lock() : nullptr) client->send(packet);
+}
+
+void CCharServer::send(const Chatrooms::Out& out) {
+    for (const auto& [to, packet] : out) send_world(to, *packet);
+}
+
+void CCharServer::send(Clans::Out&& out) {
+    while (!out.sends.empty() || !out.shown.empty() || !out.effects.empty()) {
+        for (const auto& [to, packet] : out.sends) send_world(to, *packet);
+        for (const auto& shown : out.shown) send_char(shown.who, Clans::Packets::shown(shown));
+        const auto effects = std::move(out.effects);
+        out = {};
+        try {
+            auto conn = Core::connectionPool.getConnection<Core::Osirose>();
+            for (const auto& effect : effects) {
+                if (effect.kind == Clans::Effect::Kind::Load) {
+                    clans_.loaded(effect.who, ClansDb::load(conn.get(), effect.who), out);
+                } else if (effect.kind == Clans::Effect::Kind::Found) {
+                    clans_.founded(effect.who, ClansDb::found(conn.get(), effect), out);
+                } else if (effect.kind == Clans::Effect::Kind::Mark) {
+                    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    clans_.marked(effect, ClansDb::set_mark(conn.get(), effect, now), now, out);
+                } else if (effect.kind == Clans::Effect::Kind::MarkFor) {
+                    clans_.mark_found(effect.who, effect.clan, ClansDb::mark_of(conn.get(), effect.clan), out);
+                } else {
+                    ClansDb::apply(conn.get(), effect);
+                }
+            }
+        } catch (const std::exception& e) {
+            logger_->error("Clan database error: {}", e.what());
+        }
+    }
+}
+
+bool CCharServer::dispatch_client(uint32_t charId, std::unique_ptr<RoseCommon::CRosePacket>&& packet) {
+    return IsISCServer() ? dispatch_packet(charId, std::move(packet))
+                         : iscServer_->dispatch_packet(charId, std::move(packet));
 }
 
 bool CCharServer::dispatch_packet(uint32_t charId, std::unique_ptr<RoseCommon::CRosePacket>&& packet) {
@@ -296,18 +410,21 @@ void CCharServer::load_user(std::weak_ptr<CCharClient> client, uint32_t id) {
         iscServer_->load_user(client, id);
         return;
     }
+    // From a client's network thread: the reactor uses the users too.
+    std::lock_guard<std::recursive_mutex> lock(access);
     Core::CharacterTable characterTable{};
 
     auto conn = Core::connectionPool.getConnection<Core::Osirose>();
 
-    auto charRes = conn(sqlpp::select(characterTable.name, characterTable.map)
+    auto charRes = conn(sqlpp::select(characterTable.name, characterTable.map, characterTable.level, characterTable.job)
                           .from(characterTable).where(characterTable.id == id));
 
     if (charRes.empty()) {
         return;
     }
-    User user(client, charRes.front().name, id, charRes.front().map);
-    user.set_party(partys.get_party(id)); // we load the party if there is one for that character
+    User user(client, std::string{charRes.front().name}, id, charRes.front().map);
+    user.set_level(static_cast<uint16_t>(charRes.front().level));
+    user.set_job(static_cast<int16_t>(charRes.front().job.value_or(0)));
 
     users.emplace(std::make_pair(id, user));
 }
@@ -316,50 +433,20 @@ void CCharServer::unload_user(uint32_t id) {
     if (IsISCServer() == false) {
         iscServer_->unload_user(id);
     } else {
-        if (const auto user = get_user(id); user) {
-            if (user.value()->get_party()) {
-                for (const auto& member : user.value()->get_party()->members) {
-                    if (users.count(member) && users.at(member).get_requested_party()) {
-                        users.at(member).set_requested_party({});
-                    }
-                }
-                partys.remove_member_from_party(user.value()->get_party(), user.value()->get_charId());
-            } else if (user.value()->get_requested_party()) {
-                partys.remove_party(user.value()->get_requested_party());
-            }
-        }
+        // Also from a client's destructor, on its network thread.
+        std::lock_guard<std::recursive_mutex> lock(access);
+        Parties::Out out;
+        parties_.offline(id, out);
+        Messenger::Out told;
+        messenger_.offline(id, told);
+        Clans::Out clan;
+        clans_.offline(id, clan);
+        Chatrooms::Out room;
+        chatrooms_.offline(id, room);
         users.erase(id);
+        send(out);
+        send(std::move(told));
+        send(std::move(clan));
+        send(room);
     }
-}
-
-std::shared_ptr<Party> CCharServer::create_party(User& user) {
-    auto party = partys.create_party(user.get_charId());
-    user.set_party(party);
-    return party;
-}
-
-void CCharServer::add_user_to_party(User& user, std::shared_ptr<Party> party) {
-    user.set_party(party);
-
-    RoseCommon::Packet::SrvPartyMember::PartyMember member;
-
-    member.set_tag(user.get_charId());
-    member.set_id(user.get_mapId());
-    member.set_max_hp(1);
-    member.set_hp(1);
-    member.set_status(0);
-    member.set_con(1);
-    member.set_hp_recovery(1);
-    member.set_mp_recovery(1);
-    member.set_stamina(1);
-    member.set_name(user.get_name());
-
-    for (const auto& user : party->members) {
-        auto packet = RoseCommon::Packet::SrvPartyMember::create(
-                static_cast<RoseCommon::Packet::SrvPartyMember::PartyRule>(party->options),
-                RoseCommon::Packet::SrvPartyMember::ADD, member);
-        send_char(user, std::move(packet));
-    }
-
-    partys.add_member_to_party(party, user.get_charId());
 }

@@ -18,8 +18,8 @@
 #include <vector>
 #include <iostream>
 #include <sqlite3.h>
-#include <sqlpp11/sqlpp11.h>
-#include <sqlpp11/sqlite3/sqlite3.h>
+#include <sqlpp23/sqlpp23.h>
+#include <sqlpp23/sqlite3/sqlite3.h>
 #include <nodeSessionDB.h>
 #include "connectionpool.h"
 
@@ -30,5 +30,11 @@ struct NodeDB {
 extern Core::ConnectionPool<NodeDB> &connectionPoolMem;
 
 using NodeSessionsTable = nodeSessionDB::Sessions;
+
+namespace NodeSessions {
+// The sessions table, in an SQLite database in memory: which server each
+// client session is on, for the links the node opens.
+void open_in_memory(bool debug_log = false);
+}  // namespace NodeSessions
 
 #endif

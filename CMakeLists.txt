@@ -2,7 +2,8 @@ cmake_minimum_required(VERSION 3.31.0 FATAL_ERROR)
 project("osIROSE")
 
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (CMAKE_CXX_COMPILER_LAUNCHER)
   set(ENV{CCACHE_SLOPPINESS} "pch_defines,time_macros")
@@ -31,20 +32,42 @@ include(ExternalProject)
 include(FetchContent)
 include(CheckOptions)
 
-if (NOT CMAKE_BUILD_TYPE)
-  if (OFFICIAL_BUILD)
-    set(CMAKE_BUILD_TYPE RelWithDebInfo FORCE)
+# Multi-config generators pick the configuration at build time and ignore
+# CMAKE_BUILD_TYPE, so only supply a default for the single-config ones.
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  if (OFFICIAL_DEBUG_BUILD)
+    set(_default_build_type Debug)
+  elseif (OFFICIAL_BUILD)
+    set(_default_build_type RelWithDebInfo)
   elseif (DEBUG)
-    set(CMAKE_BUILD_TYPE Debug FORCE)
-    add_compiler_flag(-DSPDLOG_TR_ON)
+    set(_default_build_type Debug)
   else ()
-    set(CMAKE_BUILD_TYPE Release FORCE)
+    set(_default_build_type Release)
   endif ()
 
-  if (OFFICIAL_DEBUG_BUILD)
-    set(CMAKE_BUILD_TYPE Debug FORCE)
-  endif ()
+  # FORCE is only meaningful together with CACHE, and it is needed here because
+  # CMake pre-creates CMAKE_BUILD_TYPE as an empty cache entry. The bare
+  # `set(CMAKE_BUILD_TYPE Release FORCE)` this replaces instead stored the
+  # two-element list "Release;FORCE" in a normal variable, which matched no
+  # known configuration - so no CMAKE_<LANG>_FLAGS_<CONFIG> were ever applied
+  # and default builds came out with no optimisation flags at all.
+  set(CMAKE_BUILD_TYPE "${_default_build_type}" CACHE STRING "Choose the type of build" FORCE)
+  set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo MinSizeRel)
+  message(STATUS "No build type specified - defaulting to ${CMAKE_BUILD_TYPE}")
+  unset(_default_build_type)
 endif ()
+
+# The Debug branch above used to also call `add_compiler_flag(-DSPDLOG_TR_ON)`.
+# That was dead in three separate ways: the macro is spelled add_compiler_flags
+# and is not even included until further down this file, the define is spelled
+# SPDLOG_TRACE_ON in the sources that test it, and the blocks it would enable
+# still use fmt::MemoryWriter, which fmt removed long before the version spdlog
+# pulls in now. Enabling it verbatim would break the build, so it is left out
+# until that tracing code is ported.
+
+# Debug builds (CI and the tests) check standard-container indexes, so an
+# out-of-range index from a client aborts instead of reading past an array.
+add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
 
 set(BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 
@@ -72,16 +95,8 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-
-#TODO: move these to find/build modules
-#set(SOL2_ROOT ${CMAKE_SUBMODULE_DIR}/sol2)
-#set(SPDLOG_ROOT ${CMAKE_SUBMODULE_DIR}/spdlog/include)
-#set(CXXOPT_ROOT ${CMAKE_SUBMODULE_DIR}/cxxopts/include)
-
 set(CONFIGURU ${CMAKE_SUBMODULE_DIR}/Configuru)
 set(VISIT_STRUCT ${CMAKE_SUBMODULE_DIR}/visit_struct/include)
-set(ASIO_INCLUDE_DIR ${CMAKE_SUBMODULE_DIR}/asio/asio/include)
-#set(ENTT_INCLUDE_DIR ${CMAKE_SUBMODULE_DIR}/entt/src/entt)
 
 #------------------------------------------------------------------------------
 # find all packages which are needed
@@ -115,11 +130,6 @@ if (WITH_GTEST)
   add_definitions(-DWITH_GTEST)
 endif ()
 
-if (WITH_GTEST AND WITH_GMOCK)
-  find_package(GMock ${REQUIRED_IF_OPTION})
-  add_definitions(-DWITH_GMOCK)
-endif ()
-
 if (WITH_TRACING)
   add_definitions(-DWITH_TRACING)
 endif ()
@@ -146,12 +156,20 @@ if (NOT CURL_FOUND)
 endif ()
 
 include(Build-sqlite3)
-include(Build-sqlpp11)
+include(Build-sqlpp23)
 include(SQLPPGenerator)
 include(Build-osirose-common)
 
 if (NOT GTEST_FOUND AND WITH_GTEST)
   include(BuildGTest)
+endif ()
+
+# generate_crash_symbols() is called by the server targets whether or not crash
+# reports are on, so the module is always included and no-ops when disabled.
+include(crashpad-symbol-generation)
+
+if (WITH_CRASH_REPORTS)
+  include(Build-crashpad)
 endif ()
 
 #--------------------------------
@@ -184,6 +202,10 @@ file(COPY "${CMAKE_SOURCE_DIR}/scripts"
 
 add_subdirectory(src)
 add_subdirectory(tools)
+
+if(WIN32)
+  include(WindowsRuntimeDlls)
+endif()
 
 install(DIRECTORY schema/ DESTINATION schema/
     COMPONENT Runtime

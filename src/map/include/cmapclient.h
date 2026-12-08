@@ -24,6 +24,7 @@
 #include "srv_npc_char.h"
 #include "srv_mob_char.h"
 #include "srv_drop_item.h"
+#include "session_refresh.h"
 
 #include <memory>
 
@@ -48,13 +49,16 @@ class CMapClient : public RoseCommon::CRoseClient, public std::enable_shared_fro
   static RoseCommon::Packet::SrvDropItem create_srv_drop_item(const EntitySystem&, Entity entity);
 
  protected:
-  virtual bool handlePacket(uint8_t* _buffer) override;
-  virtual void onDisconnected() override;
+  bool handlePacket(uint8_t* _buffer) override;
+  void onDisconnected() override;
 
+  // Keeps this client's session alive (on PAKCS_ALIVE).
   void updateSession();
 
   bool logoutReply();
-  bool joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P);
+  // A session from the login server joins, by its account's password or
+  // login token (`token`).
+  bool joinServer(uint32_t sessionID, const std::string& secret, bool token);
   bool changeCharacterReply(RoseCommon::Packet::CliChangeCharReq&& P);
 
   enum class eSTATE {
@@ -63,12 +67,18 @@ class CMapClient : public RoseCommon::CRoseClient, public std::enable_shared_fro
     ONMAP,
     SWITCHING,
   };
+  // Whether PAKCS_ALIVE keeps the session alive: once joined, loading the map
+  // or in the world.
+  static constexpr bool alive_keeps_session(eSTATE state) {
+    return state == eSTATE::LOGGEDIN || state == eSTATE::ONMAP;
+  }
 
   uint16_t access_rights_;
   eSTATE login_state_;
   uint32_t sessionId_;
   uint32_t userid_;
   uint32_t charid_;
+  Core::SessionRefresh session_refresh_;
 
   std::shared_ptr<EntitySystem> entitySystem;
   Entity entity;
