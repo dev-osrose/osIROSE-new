@@ -2,6 +2,7 @@
 
 #include <zlib.h>
 
+#include <cstdlib>
 #include <vector>
 
 namespace ClanMark {
@@ -47,7 +48,7 @@ bool is_mark(std::span<const uint8_t> file) {
   if (file.size() > file_max || file.size() < headers || file[0] != 'B' || file[1] != 'M') return false;
   const auto width = le32(file, 18), height = le32(file, 22), offset = le32(file, 10);
   const auto bits = le16(file, 28);
-  if (le32(file, 14) < 40 || width != side || (height != side && height != -side) || le16(file, 26) != 1) return false;
+  if (le32(file, 14) < 40 || width != side || std::llabs(height) != side || le16(file, 26) != 1) return false;
   if ((bits != 24 && bits != 32) || le32(file, 30) != 0) return false;  // BI_RGB only
   const auto row = (side * bits / 8 + 3) & ~int64_t{3};
   return offset >= static_cast<int64_t>(headers) && offset <= static_cast<int64_t>(file.size()) &&
