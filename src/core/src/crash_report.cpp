@@ -17,7 +17,6 @@
 #ifdef ENABLE_CRASH_REPORTS
 
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <map>
 #include <system_error>
@@ -74,7 +73,7 @@ namespace {
     _NSGetExecutablePath(nullptr, &size);
     std::string buffer(size, '\0');
     if (_NSGetExecutablePath(buffer.data(), &size) != 0) return {};
-    buffer.resize(std::strlen(buffer.c_str()));
+    if (const auto end = buffer.find('\0'); end != std::string::npos) buffer.resize(end);
     return std::filesystem::path(buffer).parent_path();
 #else
     std::error_code ec;
