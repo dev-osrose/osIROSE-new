@@ -20,6 +20,8 @@
 #include "isccommon.h"
 #include "isc_server_register.h"
 #include "cli_login_req.h"
+#include "account_auth.h"
+#include "password_check.h"
 #include "connection.h"
 #include "connectionpool.h"
 #include "croseserver.h"
@@ -80,13 +82,13 @@ void CLoginClient::sendLoginReply(SrvLoginReply::LoginResult Result) {
 }
 
 bool CLoginClient::userLoginToken(CliLoginTokenReq&& P) {
-  std::string client_token = Core::escapeData(P.get_token());
+  std::string client_token = P.get_token();
   return userLogin(eAUTH_TYPE::TOKEN, client_token);
 }
 
 bool CLoginClient::userLoginPassword(CliLoginReq&& P) {
-  username_ = Core::escapeData(P.get_username());
-  std::string password = Core::escapeData(P.get_password());
+  username_ = P.get_username();
+  std::string password = P.get_password();
   return userLogin(eAUTH_TYPE::PASSWORD, password);
 }
 
@@ -94,12 +96,6 @@ bool CLoginClient::userLogin(eAUTH_TYPE AuthType, std::string authString) {
   if (login_state_ != eSTATE::DEFAULT) {
     logger_->warn("Client {} is attempting to login when already logged in.",
                   get_id());
-    return true;
-  }
-
-  // Reject token auth until implemented
-  if (AuthType == eAUTH_TYPE::TOKEN) {
-    sendLoginReply(SrvLoginReply::INVALID_VERSION);
     return true;
   }
 
@@ -119,20 +115,27 @@ bool CLoginClient::userLogin(eAUTH_TYPE AuthType, std::string authString) {
     return true;
   }
   
-  set_name(username_);
-
-  logger_->debug("Client sent '{}' as the password", authString);
-
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::AccountTable table{};
   Core::SessionTable session{};
   try {
-    const auto res = conn(sqlpp::select(table.id, table.password, table.access, table.active, table.online, table.loginCount)
-              .from(table).where(table.accountType == "user" and table.username == username_
-                  and table.password == sqlpp::verbatim<sqlpp::text>(fmt::format("SHA2(CONCAT('{}', salt), 256)", authString))));
+    std::optional<uint32_t> account;
+    if (AuthType == eAUTH_TYPE::TOKEN) {
+      account = Core::claim_login_token(conn.get(), authString);
+    } else {
+      const auto res = conn(sqlpp::select(table.id).from(table).where(
+          table.accountType == "user" and table.username == username_ and
+          Core::password_matches(table.password, table.salt, authString)));
+      if (!res.empty()) account = res.front().id;
+    }
+    const auto res = conn(sqlpp::select(table.id, table.username, table.access, table.online, table.loginCount)
+                              .from(table)
+                              .where(table.accountType == "user" and table.id == account.value_or(0)));
 
         if (!res.empty()) {
             const auto &row = res.front();
+            username_ = std::string{row.username.value_or("")};
+            set_name(username_);
             const auto ses = conn(sqlpp::select(session.id).from(session).where(session.userid == row.id));
             if (row.access.has_value())
                 access_rights_ = *row.access;
@@ -152,12 +155,13 @@ bool CLoginClient::userLogin(eAUTH_TYPE AuthType, std::string authString) {
                                               table.lastip = get_address(),
                                               table.lasttime = std::chrono::system_clock::now())
                      .where(table.id == userid_));
-                this->set_name(username_);
                 sendLoginReply(SrvLoginReply::OK);
             } else {
                 // Online already
                 sendLoginReply(SrvLoginReply::ALREADY_LOGGEDIN);
             }
+        } else if (AuthType == eAUTH_TYPE::TOKEN) {
+            sendLoginReply(SrvLoginReply::INVALID_PASSWORD);
         } else {
             if (!conn(sqlpp::select(table.id).from(table).where(table.username == username_)).empty())
                 sendLoginReply(SrvLoginReply::INVALID_PASSWORD);
@@ -166,8 +170,7 @@ bool CLoginClient::userLogin(eAUTH_TYPE AuthType, std::string authString) {
                 auto& config = Core::Config::getInstance();
                 if (config.loginServer().createAccountOnFail) {
                   logger_->debug("Creating account");
-                    std::string query = fmt::format("CALL create_account('{}', '{}');", username_, authString);
-                    conn(query);
+                    Core::create_account(conn.get(), username_, authString);
                 }
                 sendLoginReply(SrvLoginReply::UNKNOWN_ACCOUNT);
             }

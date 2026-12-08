@@ -207,10 +207,12 @@ bool CRoseSocket::handlePacket(uint8_t* _buffer) {
 // Server Callback functions
 void CRoseSocket::onServerDisconnected() {}
 
-//TODO The socket ids in this fuction need to be fixed.
-bool CRoseSocket::onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, uint8_t* buffer_) {
-  (void)socket_id_;
-  logger_->trace("CRoseSocket::onServerReceived start");
+bool CRoseSocket::onServerReceived(uint16_t, uint16_t& packet_size_, uint8_t* buffer_) {
+  return receive_server_frame(*socket_, packet_size_, buffer_);
+}
+
+bool CRoseSocket::receive_server_frame(Core::INetwork& from, uint16_t& packet_size_, uint8_t* buffer_) {
+  logger_->trace("CRoseSocket::receive_server_frame start");
   bool rtnVal = true;
   ///*
   if (packet_size_ == 6) {
@@ -222,7 +224,7 @@ bool CRoseSocket::onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, 
 
     if (packet_size_ < 6 || packet_size_ > MAX_PACKET_SIZE) {
       logger_->debug("Client sent incorrect block header");
-      socket_->reset_internal_buffer();
+      from.reset_internal_buffer();
       return false;
     }
 
@@ -234,7 +236,7 @@ bool CRoseSocket::onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, 
   if (!crypt_.decodeServerBody(reinterpret_cast<unsigned char*>(buffer_))) {
     // ERROR!!!
     logger_->debug( "Client sent illegal block" );
-    socket_->reset_internal_buffer();
+    from.reset_internal_buffer();
     return false;
   }
 #endif
@@ -251,19 +253,19 @@ bool CRoseSocket::onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, 
   std::memcpy(res.get(), buffer_, CRosePacket::size(buffer_));
 
   recv_mutex_.lock();
-  recv_queue_.push(std::move(res));
+  server_recv_queue_.push(std::move(res));
   recv_mutex_.unlock();
 
   socket_->dispatch([this]() {
     if (true == socket_->is_active()) {
           recv_mutex_.lock();
-          bool recv_empty = recv_queue_.empty();
+          bool recv_empty = server_recv_queue_.empty();
 
           if(recv_empty == false)
           {
             bool rtnVal = true;
-            std::unique_ptr<uint8_t[]> _buffer = std::move(recv_queue_.front());
-            recv_queue_.pop();
+            std::unique_ptr<uint8_t[]> _buffer = std::move(server_recv_queue_.front());
+            server_recv_queue_.pop();
 
             rtnVal = handleServerPacket(_buffer.get());
             _buffer.reset(nullptr);
@@ -278,7 +280,7 @@ bool CRoseSocket::onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, 
         }
       });
 
-  socket_->reset_internal_buffer();
+  from.reset_internal_buffer();
   //*/
   return rtnVal;
 }

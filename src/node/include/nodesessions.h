@@ -31,4 +31,10 @@ extern Core::ConnectionPool<NodeDB> &connectionPoolMem;
 
 using NodeSessionsTable = nodeSessionDB::Sessions;
 
+namespace NodeSessions {
+// The sessions table, in an SQLite database in memory: which server each
+// client session is on, for the links the node opens.
+void open_in_memory(bool debug_log = false);
+}  // namespace NodeSessions
+
 #endif

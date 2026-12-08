@@ -2,13 +2,23 @@
 #include "entity_system.h"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 
 namespace {
-constexpr std::tuple<uint16_t, uint16_t> get_grid_position(float x, float y) {
-    uint16_t gx = x / 1000.f;
-    uint16_t gy = y / 1000.f;
-    return {gx, gy};
+constexpr float cell_size = 1000.f;  // cm: 10 m
+constexpr int view_cells = 10;      // cells seen each way
+
+// A 10 m cell; a coordinate off the grid (negative, huge or NaN, as a
+// client may send) counts as its nearest edge.
+uint16_t grid_cell(float coordinate) {
+    constexpr float last_cell = std::numeric_limits<uint16_t>::max();
+    const float cell = coordinate / cell_size;
+    return static_cast<uint16_t>(cell >= 0.f ? std::min(cell, last_cell) : 0.f);
+}
+
+std::tuple<uint16_t, uint16_t> get_grid_position(float x, float y) {
+    return {grid_cell(x), grid_cell(y)};
 }
 
 std::tuple<uint16_t, uint16_t> get_grid_position(const Component::Position& pos) {
@@ -37,12 +47,19 @@ void Nearby::remove_entity(Registry& registry, Entity entity) {
   }
 }
     
+bool Nearby::is_listed(const Registry& registry, Entity entity) const {
+  const auto* pos = registry.try_get<Component::Position>(entity);
+  if (!pos) return false;
+  const auto it = grid.find(get_grid_position(*pos));
+  return it != grid.cend() && it->second.count(entity);
+}
+
 bool Nearby::is_nearby(const EntitySystem& entitySystem, Entity first, Entity second) const {
   if (first == entt::null || second == entt::null) return false;
     auto pos_first = get_grid_position(entitySystem, first);
     auto pos_second = get_grid_position(entitySystem, second);
-    if (std::abs(std::get<0>(pos_first) - std::get<0>(pos_second)) <= 10
-        && std::abs(std::get<1>(pos_first) - std::get<1>(pos_second)) <= 10)
+    if (std::abs(std::get<0>(pos_first) - std::get<0>(pos_second)) <= view_cells
+        && std::abs(std::get<1>(pos_first) - std::get<1>(pos_second)) <= view_cells)
         return true;
     return false;
 }
@@ -50,9 +67,14 @@ bool Nearby::is_nearby(const EntitySystem& entitySystem, Entity first, Entity se
 std::vector<Entity> Nearby::get_nearby(const EntitySystem& entitySystem, Entity entity) const {
   std::set<Entity> tmp, result;
   auto pos = get_grid_position(entitySystem, entity);
-  for (uint16_t x = std::max(0, std::get<0>(pos) - 10); x < std::get<0>(pos) + 10; ++x) {
-      for (uint16_t y = std::max(0, std::get<1>(pos) - 10); y < std::get<1>(pos) + 10; ++y) {
-          if (const auto it = grid.find({x, y}); it != grid.cend()) {
+  // int, not uint16_t: next to the last cell a uint16_t counter wrapped and
+  // the loop never ended.
+  constexpr int cells = std::numeric_limits<uint16_t>::max() + 1;
+  // Up to view_cells each way, as is_nearby: one short on the far side, the
+  // view was not mutual.
+  for (int x = std::max(0, std::get<0>(pos) - view_cells); x <= std::min(cells - 1, std::get<0>(pos) + view_cells); ++x) {
+      for (int y = std::max(0, std::get<1>(pos) - view_cells); y <= std::min(cells - 1, std::get<1>(pos) + view_cells); ++y) {
+          if (const auto it = grid.find({static_cast<uint16_t>(x), static_cast<uint16_t>(y)}); it != grid.cend()) {
               tmp.insert(it->second.cbegin(), it->second.cend());
           }
       }
@@ -69,6 +91,13 @@ std::vector<Entity> Nearby::get_nearby(const EntitySystem& entitySystem, Entity 
   return {result.cbegin(), result.cend()};
 }
     
+bool Nearby::stays_in_cell(Entity entity, float old_x, float old_y, float x, float y) const {
+  const auto cell = get_grid_position(x, y);
+  if (cell != get_grid_position(old_x, old_y)) return false;
+  const auto it = grid.find(cell);
+  return it != grid.cend() && it->second.count(entity);
+}
+
 void Nearby::update_position(Entity entity, float old_x, float old_y, float x, float y) {
   if (old_x && old_y) {
     auto &list = grid[get_grid_position(old_x, old_y)];

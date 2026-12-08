@@ -163,6 +163,9 @@ class CRoseSocket {
   virtual bool handlePacket(uint8_t* _buffer) ;
   
   virtual void onServerDisconnected();
+  // A frame from a server this socket links to through `from` (a proxy's
+  // second socket): read on `from`, handled on this socket's strand.
+  bool receive_server_frame(Core::INetwork& from, uint16_t& packet_size, uint8_t* buffer);
   virtual bool onServerReceived(uint16_t socket_id_, uint16_t& packet_size_, uint8_t* buffer_) ;
   virtual bool onServerSend(uint16_t socket_id_, [[maybe_unused]] uint8_t* _buffer) ;
   virtual bool handleServerPacket([[maybe_unused]] uint8_t* _buffer) ;
@@ -172,6 +175,9 @@ class CRoseSocket {
 
   std::mutex recv_mutex_;
   std::queue<std::unique_ptr<uint8_t[]>> recv_queue_;
+  // Frames from the server a proxy (the node) links to: apart from the
+  // client's, or a frame could be handled as the other side's.
+  std::queue<std::unique_ptr<uint8_t[]>> server_recv_queue_;
 };
 
 }

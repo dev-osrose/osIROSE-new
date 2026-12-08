@@ -17,4 +17,7 @@ namespace Component {
 
     TimedCallbacks::Wrapper callback;
   };
+
+  // On a spawn point stopped by /regen off.
+  struct RegenOff {};
 }

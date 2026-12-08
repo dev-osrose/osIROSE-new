@@ -18,6 +18,7 @@
 #include "cnetwork_asio.h"
 #include "config.h"
 #include "connection.h"
+#include "schema_version.h"
 #include "crash_report.h"
 #include "network_thread_pool.h"
 #include "packetfactory.h"
@@ -199,6 +200,8 @@ int main(int argc, char* argv[]) {
     Core::connectionPool.addConnector<Core::Osirose>(
           std::bind(Core::mysqlFactory, config.database().user, config.database().password,
                                  config.database().database, config.database().host, config.database().port));
+
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
 
     MapManager app(config.mapServer().mapId);
 

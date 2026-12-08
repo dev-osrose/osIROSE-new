@@ -23,7 +23,10 @@ endif()
 FetchContent_Declare(
     osirose_common
     GIT_REPOSITORY https://github.com/dev-osrose/packets
-    GIT_TAG idl-module-updates+ssl
+    # A commit, not a branch: a moved branch broke this build once (2026-11).
+    # Master: the social packets, IDL's value-initialized members, and the
+    # revive point and weight requests in the receive factory.
+    GIT_TAG 5c37a8e2d024a79d53658520a98b693b19de17a9
     SYSTEM
 )
 

@@ -81,13 +81,18 @@ constexpr const char* kConfigJson = R"({
     "accessLevel": 6,
     "mapId": [11, 22, 33],
     "luaScript": "scripts/test_root.lua",
+    "gmCommandLevels": [{"command": "/item", "level": 100}, {"command": "/set other", "level": 250}],
     "logLevel": 4
   },
   "nodeServer": {
     "loginIp": "10.0.0.5",
     "loginPort": 39001,
     "healthPort": 40001,
-    "logLevel": 5
+    "logLevel": 5,
+    "maxConnectionsPerAddress": 8,
+    "packetsPerSecond": 50,
+    "maxPlayers": 300,
+    "floodKickSeconds": 0
   },
   "ssl": {
     "certificateChainFile": "/etc/rose/chain.pem",
@@ -250,6 +255,16 @@ TEST(Config, ParsesTheMapIdListAndReplacesTheDefault) {
   EXPECT_EQ((std::vector<uint16_t>{11, 22, 33}), map.mapId);
 }
 
+// GM command levels changed from the built-in ones, by command name.
+TEST(Config, ParsesTheGmCommandLevels) {
+  const auto& levels = Core::Config::getInstance().mapServer().gmCommandLevels;
+  ASSERT_EQ(2u, levels.size());
+  EXPECT_EQ("/item", levels[0].command);
+  EXPECT_EQ(100, levels[0].level);
+  EXPECT_EQ("/set other", levels[1].command);
+  EXPECT_EQ(250, levels[1].level);
+}
+
 TEST(Config, ParsesTheNodeServerSection) {
   auto& node = Core::Config::getInstance().nodeServer();
 
@@ -257,6 +272,15 @@ TEST(Config, ParsesTheNodeServerSection) {
   EXPECT_EQ(39001, node.loginPort);
   EXPECT_EQ(40001, node.healthPort);
   EXPECT_EQ(5, node.logLevel);
+  // The limits: as given, or their defaults.
+  EXPECT_EQ(8u, node.maxConnectionsPerAddress);
+  EXPECT_EQ(50u, node.packetsPerSecond);
+  EXPECT_EQ(300u, node.maxPlayers);
+  EXPECT_EQ(0u, node.floodKickSeconds);
+  EXPECT_EQ(4096u, node.maxConnections);
+  EXPECT_EQ(200u, node.packetBurst);
+  EXPECT_EQ(30u, node.loginTimeoutSeconds);
+  EXPECT_EQ(60u, node.sendTimeoutSeconds);
 }
 
 // The [ssl] section is a plain struct in every build -- config.h does not guard

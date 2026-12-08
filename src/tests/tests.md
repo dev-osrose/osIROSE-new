@@ -84,9 +84,10 @@ CI builds with `WITH_CRASH_REPORTS=OFF`, so on CI these two report as skipped.
 
 Deliberately, so the gaps are known rather than assumed:
 
-- **Anything taking `EntitySystem&`** — including `Calculations::get_maxhp`/`get_maxmp` and the combat damage formulas. `EntitySystem`'s constructor needs `server.json`, a live MariaDB with a populated `item_db`, a running `NetworkThreadPool`, a Lua interpreter and the whole `scripts/` tree. That is integration-test territory.
-- **The SQL call sites.** CI has no database service. The 15-case smoke program written during the sqlpp23 migration is the obvious seed if that changes.
-- **Combat randomness** — `Core::Random` is a singleton with no `seed()` and lives in the upstream common repo, so nothing that draws from it is deterministic.
+- **Handler logic in depth.** `TestKit::entity_system()` and `TestKit::character()` (`kit/test_kit.h`) give handlers an `EntitySystem` without MariaDB, Lua or clients, and `test_handler_fuzz.cpp` feeds random bodies to every packet type it takes (the Debug build's `_GLIBCXX_ASSERTIONS` and EnTT asserts turn a bad index or a missing component into an abort). That proves the handlers survive what a client sends, not that they do the right thing; the combat formulas have tests of their own (`test_battle_stats.cpp`, `test_damage.cpp`, `test_swing.cpp`, `test_run_speed.cpp`, `test_weight.cpp`, `test_experience.cpp`), the Lua item and NPC scripts still have none.
+- **Most SQL call sites.** `test_sql_injection_db.cpp` covers the login's account creation and password check, and `test_account_auth_db.cpp` the login tokens and the join checks, `test_character_db.cpp` account creation and the character create, delete and undelete writes, against a real MariaDB with the osirose schema, when `OSIROSE_TEST_DB_HOST` (and `_PORT`, `_USER`, `_PASS`, `_NAME`) is set; without it the tests skip.
+- **The node's real sockets.** `test_node_proxy.cpp` runs a `NodeClient` on `kit/fake_network.h` (no network: frames delivered as a client or server sends them, sends kept, links made by a factory), so the routing and the frame checks are covered, and `test_node_gate.cpp` the limits (`kit/node_kit.h`, a gate whose clock the test moves); the TLS links and the asio read loop are only exercised by the smoke job, which goes through the node.
+- **Randomness outside the formulas** — `Core::Random` is a singleton with no `seed()` and lives in the upstream common repo, so what still draws from it (loot) is not deterministic. The formulas take a `Battle::Roll` instead, which tests script.
 - **`Nearby`** — `grid` is private and the only observers take `EntitySystem&`, so the three mutators cannot be asserted. Its `get_grid_position` has a latent bug (`uint16_t gx = x / 1000.f` is UB for negative coordinates) that a test should pin but currently cannot reach.
 
 ## Tests that document bugs
@@ -96,8 +97,6 @@ Several tests pin *current* behavior rather than correct behavior, because fixin
 - `test_inventory_layout.cpp` — `getEquipped()` spans one slot too many and overlaps the first inventory slot.
 - `test_id_manager.cpp` — `release_id` has no ownership check, and `_max_id` wraps silently at 65535.
 - `test_lua_data.cpp` — `LuaData::get_data` is an unguarded `static_cast` whose behavior depends on the build type, because sol2 gates its type checks on `SOL_SAFE_GETTER`, which follows `NDEBUG`. In Debug it aborts the process on a missing key, a string, or a float-subtype value; in Release it silently reads a missing key as `0`, truncates floats and coerces strings. The file asserts both halves — `LuaDataDeathTest` in Debug, `LuaDataUncheckedGetter` in Release. The Release half is the more dangerous one: a script that misspells a stat produces a zeroed mob with no crash, no log line and nothing tying the result back to the script.
-- `test_exp_curve.cpp` — `get_exp_to_level` clamps at the top but not the bottom.
-- `test_escape_data.cpp` — `escapeData` does not escape backslashes and is not idempotent.
 - `test_config.cpp` — `Config::getInstance` ignores the filename after the first call, and its accessors hand out mutable references to singleton state.
 - `test_ssl_config.cpp` — `requireClientCert` is a server-side flag that `MakeSslClientConfig` also reads as "present our own certificate outbound"; the coupling is invisible at every call site.
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "password_check.h"
 #include "connection.h"
 #include "connectionpool.h"
 #include "cloginisc.h"
@@ -53,21 +54,21 @@ bool CLoginISC::serverAuth(CliLoginReq&& P) {
     logger_->warn("ISC {} is attempting to auth multiple times.", get_id());
     return false;
   }
-  std::string username_ = Core::escapeData(P.get_username());
-  std::string clientpass = Core::escapeData(P.get_password());
+  std::string username_ = P.get_username();
+  std::string clientpass = P.get_password();
   
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::AccountTable table{};
   try {
     const auto res = conn(sqlpp::select(table.id)
               .from(table).where(table.accountType == "system" and table.username == username_
-                  and table.password == sqlpp::verbatim<sqlpp::text>(fmt::format("SHA2(CONCAT('{}', salt), 256)", clientpass))));
+                  and Core::password_matches(table.password, table.salt, clientpass)));
 
         if (!res.empty()) {
           login_state_ = eSTATE::LOGGEDIN;
           return true;
         } else {
-          logger_->error("Char server auth from '{}' failed to auth with User: '{}' Pass: '{}'", get_address(), username_, clientpass);
+          logger_->error("Char server auth from '{}' failed for system account '{}'", get_address(), username_);
         }
   } catch (const sqlpp::exception &e) {
     logger_->error("Error while accessing the database: {}", e.what());

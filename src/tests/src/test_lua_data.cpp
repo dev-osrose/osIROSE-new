@@ -6,6 +6,8 @@
 #include <sol/sol.hpp>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <tuple>
@@ -199,10 +201,22 @@ TEST_F(LuaFixture, AcceptsOnlyIntegerSubtypeArithmetic) {
 // this test pass. Both halves below are what such a fix has to flip.
 #if SOL_IS_ON(SOL_SAFE_GETTER)
 
+// sol2's own panic handler throws a sol::error out through Lua's C frames.
+// GCC cannot unwind those and terminates on the spot. MSVC can: unwinding runs
+// ~sol::state on the lua_State the error left corrupt, and the Debug CRT
+// reports the heap corruption in a modal dialog that waits forever for a click
+// on a desktop session (a GitHub runner). Ending the process in the panic, as
+// Lua's own handler does, keeps the message and unwinds nothing.
+int abort_on_panic(lua_State* L) {
+  const char* message = lua_tostring(L, -1);
+  std::fprintf(stderr, "%s\n", message ? message : "Lua panic");
+  std::abort();
+}
+
 TEST(LuaDataDeathTest, MissingKeyAbortsTheProcess) {
   EXPECT_DEATH(
       {
-        sol::state lua;
+        sol::state lua(abort_on_panic);
         lua.open_libraries(sol::lib::base);
         sol::table t = lua.create_table();
         t["level"] = 5;
@@ -220,7 +234,7 @@ TEST(LuaDataDeathTest, MissingKeyAbortsTheProcess) {
 TEST(LuaDataDeathTest, FloatStatAbortsEvenWithNoFractionalPart) {
   EXPECT_DEATH(
       {
-        sol::state lua;
+        sol::state lua(abort_on_panic);
         lua.open_libraries(sol::lib::base);
         sol::table t = lua.create_table();
         t["hp"] = 10.0;  // not 10.5 -- exactly ten, as a float
@@ -234,7 +248,7 @@ TEST(LuaDataDeathTest, FloatDivisionInAScriptAbortsTheProcess) {
   // The same thing as a script would actually write it.
   EXPECT_DEATH(
       {
-        sol::state lua;
+        sol::state lua(abort_on_panic);
         lua.open_libraries(sol::lib::base);
         sol::environment env(lua, sol::create, lua.globals());
         lua.script(R"(mob = { hp = 100 / 4 })", env);
@@ -249,7 +263,7 @@ TEST(LuaDataDeathTest, FloatDivisionInAScriptAbortsTheProcess) {
 TEST(LuaDataDeathTest, StringStatAbortsTheProcess) {
   EXPECT_DEATH(
       {
-        sol::state lua;
+        sol::state lua(abort_on_panic);
         lua.open_libraries(sol::lib::base);
         sol::table t = lua.create_table();
         t["hp"] = "100";

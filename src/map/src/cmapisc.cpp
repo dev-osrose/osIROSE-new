@@ -206,10 +206,9 @@ bool CMapISC::onShutdown() {
 
   if (is_active() == true) {
     if (get_type() == RoseCommon::Isc::ServerType::CHAR) {
-      if (socket_->reconnect() == true) {
-        logger_->info("Reconnected to character server.");
-        result = false;
-      }
+      if (!is_outbound()) return result;
+      reconnect_later("character server");
+      result = false;
     } else {
       auto packet = Packet::IscShutdown::create(get_type(), get_id());
       std::lock_guard<std::mutex> lock(server_->GetISCListMutex());

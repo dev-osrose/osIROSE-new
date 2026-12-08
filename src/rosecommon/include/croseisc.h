@@ -15,9 +15,13 @@
 #ifndef _CROSEISC_H_
 #define _CROSEISC_H_
 
+#include <asio/steady_timer.hpp>
+
 #include <atomic>
+#include <memory>
 
 #include "croseclient.h"
+#include "reconnect_pacing.h"
 
 namespace RoseCommon {
 
@@ -55,8 +59,17 @@ class CRoseISC : public CRoseClient {
   virtual bool onSend(uint16_t socket_id_, uint8_t* _buffer) override;
   virtual bool handlePacket(uint8_t* _buffer) override;
 
+  // For a dropped outbound link: reconnects after ReconnectPacing's wait, and
+  // again with a longer one while that fails. For onShutdown(), which then
+  // returns false.
+  void reconnect_later(const char* peer);
+  // Whether this end dialled the link (an accepted link is never reconnected).
+  [[nodiscard]] bool is_outbound() const;
+
  private:
   std::atomic<bool> connected_{false};
+  ReconnectPacing reconnect_pacing_;
+  std::unique_ptr<asio::steady_timer> reconnect_timer_;
 };
 
 }

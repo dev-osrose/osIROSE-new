@@ -18,6 +18,7 @@
 #include "config.h"
 #include "version.h"
 #include "connection.h"
+#include "schema_version.h"
 #include "network_thread_pool.h"
 #include "cnetwork_asio.h"
 #include "crash_report.h"
@@ -27,6 +28,7 @@
 #include "ccharserver.h"
 #include "ccharisc.h"
 #include "health_server.h"
+#include "isc_packets.h"
 #include "rose_ssl_config.h"
 
 namespace {
@@ -188,6 +190,7 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, [](int signal){ gSignalStatus = signal; });
     RoseCommon::register_recv_packets();
     RoseCommon::register_send_packets();
+    Char::register_isc_packets();
     ParseCommandLine(argc, argv);
 
     Core::Config& config = Core::Config::getInstance();
@@ -227,6 +230,8 @@ int main(int argc, char* argv[]) {
               config.database().host,
               config.database().port));
 
+    if (!Core::schema_is_current(Core::connectionPool.getConnection<Core::Osirose>().get())) return 1;
+
     // The servers live in their own scope so they are destroyed *before*
     // DeleteInstance() below. They hold a raw pointer to the thread pool and
     // were constructed against the io_context it owns, so destroying them after
@@ -248,6 +253,13 @@ int main(int argc, char* argv[]) {
         return 1;
       }
 
+      // New characters start with their race's stats.
+      clientServer.set_starting_stats(CharacterDb::load_starting_stats(config.charServer().dataDir));
+      if (auto log = console.lock()) {
+        if (clientServer.starting_stats().empty())
+          log->warn("No init_avatar.json in {}: new characters start with the table's stats",
+                    config.charServer().dataDir);
+      }
       clientServer.init(config.serverData().listenIp, config.charServer().clientPort);
       if (!RoseCommon::ApplySslServerConfig(clientServer, config, "char client")) return 1;
       if (!clientServer.listen()) {

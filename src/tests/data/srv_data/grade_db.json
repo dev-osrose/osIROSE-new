@@ -1,0 +1,4 @@
+[{"Id": 0, "Attack": 0, "Hit": 0, "Defense": 0, "Resistance": 0, "Avoid": 0, "GlowColor": 0},
+ {"Id": 1, "Attack": 0, "Hit": 7, "Defense": 4, "Resistance": 0, "Avoid": 1, "GlowColor": 6},
+ {"Id": 2, "Attack": 0, "Hit": 14, "Defense": 7, "Resistance": 0, "Avoid": 2, "GlowColor": 12},
+ {"Id": 3, "Attack": 0, "Hit": 21, "Defense": 10, "Resistance": 0, "Avoid": 3, "GlowColor": 18}]

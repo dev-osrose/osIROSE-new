@@ -65,6 +65,10 @@ endif ()
 # pulls in now. Enabling it verbatim would break the build, so it is left out
 # until that tracing code is ported.
 
+# Debug builds (CI and the tests) check standard-container indexes, so an
+# out-of-range index from a client aborts instead of reading past an array.
+add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
+
 set(BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 
 if ("${CMAKE_GENERATOR}" MATCHES "Visual Studio")
@@ -143,9 +147,9 @@ if (NOT LUA_FOUND)
   include(BuildLua)
 endif ()
 
-#if (NOT ZLIB_FOUND)
-#  include(Build-zlib)
-#endif ()
+if (NOT ZLIB_FOUND)
+  include(Build-zlib)
+endif ()
 
 if (NOT CURL_FOUND)
   include(BuildCURL)
@@ -198,6 +202,10 @@ file(COPY "${CMAKE_SOURCE_DIR}/scripts"
 
 add_subdirectory(src)
 add_subdirectory(tools)
+
+if(WIN32)
+  include(WindowsRuntimeDlls)
+endif()
 
 install(DIRECTORY schema/ DESTINATION schema/
     COMPONENT Runtime

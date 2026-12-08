@@ -108,7 +108,13 @@ class Config {
     uint16_t healthPort = 30100;
     bool instantCharDelete = true;
     uint8_t accessLevel = 1;
+    std::string dataDir = "srv_data";  // rose_data_converter's JSON export (init_avatar.json)
     uint8_t logLevel = 2;
+  };
+  // A GM command's access level, changed from its built-in one.
+  struct GmCommandLevel {
+    std::string command;  // with its "/", e.g. "/item" or "/set other"
+    uint16_t level = 0;
   };
   struct MapServer {
     std::string channelName = "Athena";
@@ -121,6 +127,8 @@ class Config {
     uint8_t accessLevel = 1;
     std::vector<uint16_t> mapId = {1, 2, 3, 5, 6, 8, 9, 11, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 37, 51, 52, 53, 54, 55, 56, 57, 59, 61, 62, 63};
     std::string luaScript = "scripts/root.lua";
+    std::string dataDir = "srv_data";  // rose_data_converter's JSON export
+    std::vector<GmCommandLevel> gmCommandLevels;  // overrides of the built-in levels
     uint8_t logLevel = 2;
   };
   struct NodeServer {
@@ -128,6 +136,20 @@ class Config {
     uint16_t loginPort = 29000;
     uint16_t healthPort = 30000; // Same default as login server since it is basically a proxy
     uint8_t logLevel = 2;
+    // Limits on the clients; 0 turns one off. The TLS handshake's is
+    // ssl.handshakeTimeoutSeconds.
+    uint32_t maxConnections = 4096;          // open at once, in all
+    uint32_t maxConnectionsPerAddress = 32;  // open at once from one address
+    uint32_t packetsPerSecond = 100;         // a connection's frames past its burst; the rest are dropped
+    uint32_t packetBurst = 200;
+    uint32_t floodKickSeconds = 20;          // seconds over that rate, of the last floodWindowSeconds,
+    uint32_t floodWindowSeconds = 30;        // that close the connection (at most 64)
+    uint32_t loginTimeoutSeconds = 30;       // to log in or join after connecting
+    uint32_t charSelectPerSecond = 1;        // character lists, creations and deletions, each past
+    uint32_t charSelectBurst = 5;            // its burst: later ones wait their turn
+    uint32_t sendTimeoutSeconds = 60;        // a write to a client that has stopped reading
+    uint32_t maxPlayers = 0;                 // past it a login is told TOO_MANY_USERS
+    uint32_t playerGraceSeconds = 30;        // a player's place, after its last connection closes
   };
   /// TLS material, shared by every server and ISC client in this deployment.
   /// Only consulted in a build with ENABLE_SSL=ON; in that build a listening
@@ -182,9 +204,13 @@ class Config {
 VISITABLE_STRUCT(Core::Config::Database, host, database, user, password, port);
 VISITABLE_STRUCT(Core::Config::ServerData, id, externalIp, listenIp, iscListenIp, autoConfigureUrl, core_dump_path, crash_report_url, parentId, maxConnections, useThreads, autoConfigureAddress, maxThreads, accessLevel, mode);
 VISITABLE_STRUCT(Core::Config::LoginServer, createAccountOnFail, clientPort, iscPort, healthPort, accessLevel, logLevel);
-VISITABLE_STRUCT(Core::Config::CharServer, worldName, loginIp, loginUser, loginPassword, clientPort, iscPort, healthPort, instantCharDelete, accessLevel, logLevel);
-VISITABLE_STRUCT(Core::Config::MapServer, channelName, charIp, charUser, charPassword, clientPort, iscPort, healthPort, accessLevel, mapId, luaScript, logLevel);
-VISITABLE_STRUCT(Core::Config::NodeServer, loginIp, loginPort, healthPort, logLevel);
+VISITABLE_STRUCT(Core::Config::CharServer, worldName, loginIp, loginUser, loginPassword, clientPort, iscPort, healthPort, instantCharDelete, accessLevel, dataDir, logLevel);
+VISITABLE_STRUCT(Core::Config::GmCommandLevel, command, level);
+VISITABLE_STRUCT(Core::Config::MapServer, channelName, charIp, charUser, charPassword, clientPort, iscPort, healthPort, accessLevel, mapId, luaScript, dataDir, gmCommandLevels, logLevel);
+VISITABLE_STRUCT(Core::Config::NodeServer, loginIp, loginPort, healthPort, logLevel, maxConnections,
+                 maxConnectionsPerAddress, packetsPerSecond, packetBurst, floodKickSeconds, floodWindowSeconds,
+                 loginTimeoutSeconds, charSelectPerSecond, charSelectBurst, sendTimeoutSeconds, maxPlayers,
+                 playerGraceSeconds);
 VISITABLE_STRUCT(Core::Config::Ssl, certificateChainFile, privateKeyFile, privateKeyPassword, dhParamsFile, clientCaFile, requireClientCert, handshakeTimeoutSeconds, verifyPeer, caFile, caPath, sniHostname, cipherList);
 VISITABLE_STRUCT(Core::Config::Configuration, database, serverData, loginServer, charServer, mapServer, nodeServer, ssl);
 

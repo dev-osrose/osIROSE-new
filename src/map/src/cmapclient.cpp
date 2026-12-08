@@ -16,10 +16,14 @@
 #include <utility>
 #include "transform.h"
 #include "cmapclient.h"
+#include "riding/riding.h"
+#include "client_packets.h"
 #include "cmapisc.h"
 #include "cmapserver.h"
 #include "config.h"
 #include "connection.h"
+#include "account_auth.h"
+#include "cli_join_server_token_req.h"
 #include "epackettype.h"
 #include "entity.h"
 #include "srv_inventory_data.h"
@@ -31,15 +35,25 @@
 #include "srv_logout_reply.h"
 #include "srv_chan_char_reply.h"
 #include "combat/combat.h"
-#include "utils/calculation.h"
+#include "combat/revive.h"
+#include "combat/speed.h"
+
+#include <algorithm>
 
 #include "components/basic_info.h"
+#include "components/caller.h"
+#include "components/summons.h"
+#include "components/field_item.h"
 #include "components/faction.h"
 #include "components/character_graphics.h"
 #include "components/computed_values.h"
 #include "components/destination.h"
 #include "components/guild.h"
+#include "map/clan.h"
 #include "components/hotbar.h"
+#include "components/quests.h"
+#include "quests/quest_log.h"
+#include "combat/swing.h"
 #include "components/inventory.h"
 #include "components/level.h"
 #include "components/life.h"
@@ -51,12 +65,17 @@
 #include "components/skills.h"
 #include "components/stamina.h"
 #include "components/stats.h"
+#include "components/states.h"
 #include "components/status_effects.h"
 #include "components/target.h"
+#include "components/shop.h"
 #include "components/wishlist.h"
 #include "itemdb.h"
+#include "skills/effects.h"
+#include "components/event_object.h"
 
 #include "isc_client_status.h"
+#include "session_world.h"
 
 using namespace RoseCommon;
 
@@ -78,14 +97,17 @@ bool CMapClient::handlePacket(uint8_t* _buffer) {
   logger_->debug("new packet 0x{0:02x} arrived", to_underlying(CRosePacket::type(_buffer)));
   switch (CRosePacket::type(_buffer)) {
     case ePacketType::PAKCS_ALIVE:
-      if (login_state_ != eSTATE::LOGGEDIN) {
-        // logger_->warn("Client {} is attempting to execute an action before logging in.", get_id());
-        return true;
-      }
-      updateSession();
-      break;
-    case ePacketType::PAKCS_JOIN_SERVER_REQ:
-      return joinServerReply(Packet::CliJoinServerReq::create(_buffer));  // Allow client to connect
+      // Only for the session: nothing goes on to the entity system.
+      if (alive_keeps_session(login_state_)) updateSession();
+      return true;
+    case ePacketType::PAKCS_JOIN_SERVER_REQ: {
+      const auto P = Packet::CliJoinServerReq::create(_buffer);
+      return joinServer(P.get_sessionId(), P.get_password(), false);
+    }
+    case ePacketType::PAKCS_JOIN_SERVER_TOKEN_REQ: {
+      const auto P = Packet::CliJoinServerTokenReq::create(_buffer);
+      return joinServer(P.get_sessionId(), P.get_token(), true);
+    }
     case ePacketType::PAKCS_CHANGE_CHAR_REQ:
       return changeCharacterReply(Packet::CliChangeCharReq::create(_buffer));
     case ePacketType::PAKCS_CHANGE_MAP_REQ:
@@ -104,6 +126,10 @@ bool CMapClient::handlePacket(uint8_t* _buffer) {
   if (login_state_ == eSTATE::DEFAULT) {
     logger_->warn("Client {} is attempting to execute an action before logging in.", get_id());
     return CRoseClient::handlePacket(_buffer);
+  }
+  if (!client_may_send(CRosePacket::type(_buffer))) {
+    logger_->warn("Client {} sent a server packet 0x{:02x}, dropped", get_id(), to_underlying(CRosePacket::type(_buffer)));
+    return true;
   }
   if (entitySystem->dispatch_packet(entity, RoseCommon::fetchPacket(_buffer))) {
       return true;
@@ -126,18 +152,11 @@ void CMapClient::send(const RoseCommon::CRosePacket& packet, const bool force) {
     }
 }
 
-void CMapClient::updateSession() const {
+void CMapClient::updateSession() {
   logger_->trace("CMapClient::updateSession()");
-  using namespace std::chrono_literals;
-  static std::chrono::steady_clock::time_point time{};
-
-  if (Core::Time::GetTickCount() - time < 2min)
-    return;
-
-  time = Core::Time::GetTickCount();
-  Core::SessionTable session{};
+  if (!session_refresh_.due(Core::Time::GetTickCount())) return;
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-  conn(sqlpp::update(session).set(session.time = std::chrono::system_clock::now()).where(session.userid == get_id()));
+  Core::refresh_session(conn.get(), sessionId_);
 }
 
 void CMapClient::onDisconnected() {
@@ -156,7 +175,7 @@ void CMapClient::onDisconnected() {
           RoseCommon::Packet::IscClientStatus::create(entityId, RoseCommon::Packet::IscClientStatus::DISCONNECTED), charId);
       Core::AccountTable table{};
       auto conn = Core::connectionPool.getConnection<Core::Osirose>();
-      conn(sqlpp::update(table).set(table.online = 0).where(table.id == get_id()));
+      conn(sqlpp::update(table).set(table.online = 0).where(table.id == userid_));
   }
 }
 
@@ -177,26 +196,29 @@ bool CMapClient::logoutReply() {
   return true;
 }
 
-bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
-  logger_->trace("CMapClient::joinServerReply()");
+bool CMapClient::joinServer(uint32_t sessionID, const std::string& secret, bool token) {
+  logger_->trace("CMapClient::joinServer()");
 
   if (login_state_ != eSTATE::DEFAULT) {
     logger_->warn("Client {} is attempting to login when already logged in.", get_id());
     return true;
   }
 
-  uint32_t sessionID = P.get_sessionId();
-  std::string password = Core::escapeData(P.get_password());
-
   auto conn = Core::connectionPool.getConnection<Core::Osirose>();
   Core::AccountTable accounts{};
   Core::SessionTable sessions{};
   try {
+    const bool authorised = token ? Core::session_token_ok(conn.get(), sessionID, secret)
+                                  : Core::session_password_ok(conn.get(), sessionID, secret);
+    if (!authorised) {
+      logger_->debug("Client {} failed the session check.", get_id());
+      CRoseClient::send(Packet::SrvJoinServerReply::create(Packet::SrvJoinServerReply::INVALID_PASSWORD, 0));
+      return true;
+    }
     const auto res = conn(
         sqlpp::select(sessions.userid, sessions.charid, sessions.worldip, accounts.platinium, accounts.access)
             .from(sessions.join(accounts).on(sessions.userid == accounts.id))
-            .where(sessions.id == sessionID and accounts.password == sqlpp::verbatim<sqlpp::text>(fmt::format(
-                                                                         "SHA2(CONCAT('{}', salt), 256)", password))));
+            .where(sessions.id == sessionID));
 
     if (!res.empty()) {
       logger_->debug("Client {} auth OK.", get_id());
@@ -217,9 +239,8 @@ bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
 
       if (entity != entt::null) {
         Core::Config& config = Core::Config::getInstance();
-        conn(sqlpp::update(sessions)
-                 .set(sessions.worldip = config.serverData().externalIp, sessions.worldport = config.mapServer().clientPort)
-                 .where(sessions.id == sessionID));
+        Core::session_joined_world(conn.get(), sessionID, config.serverData().externalIp,
+                                   config.mapServer().clientPort);
 
         const auto& basicInfo = entitySystem->get_component<Component::BasicInfo>(entity);
         logger_->debug("Entity {} has name {}", entity, basicInfo.name);
@@ -227,7 +248,7 @@ bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
 
         CRoseClient::send(Packet::SrvJoinServerReply::create(Packet::SrvJoinServerReply::OK, basicInfo.id));
 
-        if (!row.worldip.has_value()) { // if there is already a world ip, the client is switching servers so we shouldn't send it the starting data
+        if (!switching_maps(row.worldip)) {
           // SEND PLAYER DATA HERE!!!!!!
 
           auto packet = Packet::SrvSelectCharReply::create();
@@ -244,11 +265,17 @@ bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
           const auto& skills = entitySystem->get_component<Component::Skills>(entity);
           const auto& hotbar = entitySystem->get_component<Component::Hotbar>(entity);
           auto& computed_values = entitySystem->get_component<Component::ComputedValues>(entity);
-          computed_values.runSpeed = Calculations::get_runspeed(*entitySystem, entity);
+          computed_values.runSpeed = Battle::base_run_speed(entitySystem->registry(), entity);
           packet.set_race(characterGraphics.race);
+          // The cart's health: what its parts give (it never breaks down here).
+          packet.set_patHp(static_cast<uint16_t>(
+              std::clamp(Riding::cart_max_hp(entitySystem->registry(), entity), 0, int32_t{UINT16_MAX})));
 
-          auto spawn = Combat::get_spawn_point(*entitySystem, entity, Packet::CliReviveReq::ReviveRequest::START_POSITION);
-          entitySystem->update_position(entity, std::get<1>(spawn), std::get<2>(spawn));
+          // Where it was saved, as the original.
+          const auto start = Battle::login_place(entitySystem->registry(), entity, Battle::dice());
+          // Out of view since its load: placed only; the map request announces it.
+          position.x = start.x;
+          position.y = start.y;
           
           packet.set_map(position.map);
           packet.set_x(position.x);
@@ -303,7 +330,12 @@ bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
           }));
           CRoseClient::send(packetInv);
 
-          CRoseClient::send(Packet::SrvQuestData::create());
+          auto packetQuests = QuestLog::packet(entitySystem->get_component<Component::Quests>(entity));
+          packetQuests.set_wishlist(Core::transform(entitySystem->get_component<Component::Wishlist>(entity).items,
+                                                    [this](const auto& item) {
+                                                      return entitySystem->item_to_item<Packet::SrvQuestData>(item);
+                                                    }));
+          CRoseClient::send(packetQuests);
 
           CRoseClient::send(Packet::SrvBillingMessage::create());
         } else {
@@ -335,6 +367,27 @@ bool CMapClient::joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P) {
   return true;
 }
 
+namespace {
+// What those coming into view see of the states on it.
+template <typename Packet>
+void set_shown_states(const Registry& registry, Entity entity, Packet& packet) {
+  const auto* states = registry.try_get<Component::States>(entity);
+  if (!states) return;
+  auto [flags, values] = Effects::shown(*states);
+  packet.set_statusFlag(flags);
+  packet.set_statusValues(std::move(values));
+}
+
+// The id of what it targets: 0 for none, and for one gone by now (a monster
+// killed and deleted while a player still had it targeted).
+uint16_t target_id(const EntitySystem& entitySystem, Entity entity) {
+  const auto* target = entitySystem.try_get_component<Component::Target>(entity);
+  if (!target || !entitySystem.is_valid(target->target)) return 0;
+  const auto* info = entitySystem.try_get_component<Component::BasicInfo>(target->target);
+  return info ? info->id : 0;
+}
+}  // namespace
+
 RoseCommon::Packet::SrvPlayerChar CMapClient::create_srv_player_char(const EntitySystem& entitySystem, Entity entity) {
     const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
     const auto& characterGraphics = entitySystem.get_component<Component::CharacterGraphics>(entity);
@@ -356,19 +409,15 @@ RoseCommon::Packet::SrvPlayerChar CMapClient::create_srv_player_char(const Entit
         packet.set_destY(position.y);
     }
     packet.set_command(computedValues.command);
-    if (const auto* target = entitySystem.try_get_component<Component::Target>(entity); target && target->target != entt::null) {
-        const auto& target_basicInfo = entitySystem.get_component<Component::BasicInfo>(target->target);
-        packet.set_targetId(target_basicInfo.id);
-    } else {
-        packet.set_targetId(0);
-    }
+    packet.set_targetId(target_id(entitySystem, entity));
     packet.set_moveMode(computedValues.moveMode);
     packet.set_hp(life.hp);
     packet.set_teamId(basicInfo.teamId);
-    packet.set_statusFlag(computedValues.statusFlag);
+    set_shown_states(entitySystem.registry(), entity, packet);
     packet.set_race(characterGraphics.race);
     packet.set_runSpeed(computedValues.runSpeed);
-    packet.set_atkSpeed(computedValues.atkSpeed);
+    // What passive skills add: clients work the weapon's own speed out themselves.
+    packet.set_atkSpeed(static_cast<int16_t>(Battle::passive_attack_speed(entitySystem.registry(), entity)));
     packet.set_weightRate(computedValues.weightRate);
     packet.set_face(characterGraphics.face);
     packet.set_hair(characterGraphics.hair);
@@ -381,9 +430,16 @@ RoseCommon::Packet::SrvPlayerChar CMapClient::create_srv_player_char(const Entit
     packet.set_job(basicInfo.job);
     packet.set_level(level.level);
     packet.set_z(position.z);
-    packet.set_subFlag(computedValues.subFlag);
+    packet.set_subFlag(static_cast<RoseCommon::Packet::SrvPlayerChar::SubFlag>(computedValues.subFlag));
+    // At its shop: its look and title after the names.
+    if (const auto* shop = entitySystem.try_get_component<Component::Shop>(entity)) {
+        packet.set_subFlag(RoseCommon::Packet::SrvPlayerChar::STORE_MODE);
+        packet.set_shopSkin(shop->skin);
+        packet.set_shopTitle(shop->title);
+    }
     packet.set_name(basicInfo.name);
     packet.set_otherName(basicInfo.name);
+    packet.set_clan(Clan::tag(entitySystem.registry(), entity));
   return packet;
 }
 
@@ -402,17 +458,13 @@ RoseCommon::Packet::SrvNpcChar CMapClient::create_srv_npc_char(const EntitySyste
     packet.set_destY(dest->y);
   }
   packet.set_command(computedValues.command);
-  if (const auto* target = entitySystem.try_get_component<Component::Target>(entity); target && target->target != entt::null) {
-      const auto& target_basic_info = entitySystem.get_component<Component::BasicInfo>(target->target);
-      packet.set_targetId(target_basic_info.id);
-  } else {
-      packet.set_targetId(0);
-  }
+  packet.set_targetId(target_id(entitySystem, entity));
   packet.set_moveMode(computedValues.moveMode);
   packet.set_hp(life.hp);
   packet.set_teamId(basicInfo.teamId);
-  packet.set_statusFlag(computedValues.statusFlag);
-  packet.set_npcId(npc.id);
+  set_shown_states(entitySystem.registry(), entity, packet);
+  // One a quest hid has a negative id: its client keeps it hidden.
+  packet.set_npcId(entitySystem.has_component<Component::NpcHidden>(entity) ? static_cast<uint16_t>(-npc.id) : npc.id);
   packet.set_questId(npc.quest);
   packet.set_angle(npc.angle);
   packet.set_eventStatus(npc.event_status);
@@ -435,16 +487,20 @@ RoseCommon::Packet::SrvMobChar CMapClient::create_srv_mob_char(const EntitySyste
     packet.set_destY(dest->y);
   }
   packet.set_command(computedValues.command);
-  if (const auto* target = entitySystem.try_get_component<Component::Target>(entity); target && target->target != entt::null) {
-      const auto& target_basicInfo = entitySystem.get_component<Component::BasicInfo>(target->target);
-      packet.set_targetId(target_basicInfo.id);
-  } else {
-      packet.set_targetId(0);
-  }
+  packet.set_targetId(target_id(entitySystem, entity));
   packet.set_moveMode(computedValues.moveMode);
   packet.set_hp(life.hp);
   packet.set_teamId(basicInfo.teamId);
-  packet.set_statusFlag(computedValues.statusFlag);
+  set_shown_states(entitySystem.registry(), entity, packet);
+  // A summon (with its life time) names its owner and skill after the
+  // states (Add_ADJ_STATUS).
+  const auto* summoned = entitySystem.try_get_component<Component::Summoned>(entity);
+  const auto* caller = entitySystem.try_get_component<Component::Caller>(entity);
+  if (summoned && caller && (packet.get_statusFlag() & Effects::flag(Effects::Kind::LAST_LASTING)) &&
+      entitySystem.is_valid(caller->owner)) {
+    packet.add_summonOwner(entitySystem.get_component<Component::BasicInfo>(caller->owner).id);
+    packet.add_summonSkill(static_cast<int16_t>(summoned->skill));
+  }
   packet.set_npcId(mob.id);
   packet.set_questId(mob.quest);
 
@@ -460,9 +516,14 @@ RoseCommon::Packet::SrvDropItem CMapClient::create_srv_drop_item(const EntitySys
     packet.set_y(pos.y);
     packet.set_item(entitySystem.item_to_item<Packet::SrvDropItem>(entity));
     packet.set_id(basicInfo.id);
-    if (const auto* owner = entitySystem.try_get_component<Component::Owner>(entity); owner && owner->owner != entt::null) {
-        const auto& owner_basic_info = entitySystem.get_component<Component::BasicInfo>(owner->owner);
-        packet.set_ownerId(owner_basic_info.id);
+    if (const auto* field = entitySystem.try_get_component<Component::FieldItem>(entity)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (entitySystem.is_valid(field->owner)) {
+            packet.set_ownerId(entitySystem.get_component<Component::BasicInfo>(field->owner).id);
+        }
+        // Milliseconds left, as much as the field holds.
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(field->gone_at - now).count();
+        packet.set_timeToLive(static_cast<uint16_t>(std::clamp<int64_t>(left, 0, UINT16_MAX)));
     }
     return packet;
 }

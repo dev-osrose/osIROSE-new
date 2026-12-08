@@ -6,147 +6,201 @@ env:
   WITH_CRASH_REPORTS: OFF
 
 jobs:
+  # Linux in Ubuntu 26.04, as the Dockerfile and the GitLab CI: the bank's
+  # argon2id needs OpenSSL 3.2 or later, which ubuntu-latest (24.04) lacks.
   linux_debug:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
     runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    # The database tests run against it (they skip without OSIROSE_TEST_DB_HOST).
+    services:
+      db:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: osirose-ci
+          MARIADB_DATABASE: osirose
+          MARIADB_USER: osirose
+          MARIADB_PASSWORD: osirose
     env:
       BUILD_TYPE: Debug
+      DEBIAN_FRONTEND: noninteractive
+      OSIROSE_TEST_DB_HOST: db
     steps:
+      # Before the checkout, which needs git for the submodules. libssl-dev is
+      # for ENABLE_SSL below. This job is the only one that compiles the
+      # USE_SSL branch; linux_release stays plaintext so both sides of every
+      # #ifdef keep building.
+      - name: Install build dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates build-essential cmake ninja-build git curl patch zstd \
+            libmariadb-dev mariadb-client libreadline-dev libsqlite3-dev libssl-dev libcurl4-openssl-dev zlib1g-dev \
+            libncurses-dev python3-pyparsing
+
+      # The packets library's IDL generator is Rust.
+      - name: Install Rust
+        shell: bash
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
       - uses: actions/checkout@v6
         with:
           submodules: recursive
       - name: Get processor arch
-        run: echo "PROCESSOR_ARCH=`uname -p`" >> $GITHUB_ENV
-
-      # libssl-dev is for ENABLE_SSL below. This job is the only one that
-      # compiles the USE_SSL branch; linux_release stays plaintext so both
-      # sides of every #ifdef keep building.
-      - name: Install MariaDB Client Library (Ubuntu/Debian)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libmariadb-dev mariadb-client libreadline-dev g++-14 libssl-dev
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "PROCESSOR_ARCH=`uname -p`" >> $GITHUB_ENV
 
       - name: Create Build Environment
-        run: cmake -E make_directory ${{github.workspace}}/build
+        run: cmake -E make_directory "$GITHUB_WORKSPACE"/build
 
-      - name: Get Submodule Info
-        id: get-submodule-info
-        run: git ls-tree -r HEAD:3rdparty > ${{github.workspace}}/submodule_info
+      # ccache, the release the client's CI images pin. A cache key is never
+      # overwritten, so each run saves its own and restores the newest earlier one.
+      - name: Install ccache
         shell: bash
+        run: |
+          curl -fsSL -o /tmp/ccache.tar.gz https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.gz
+          echo "e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0  /tmp/ccache.tar.gz" | sha256sum -c --quiet -
+          tar -xzf /tmp/ccache.tar.gz -C /usr/local/bin --strip-components=1 ccache-4.14.3-linux-x86_64-musl-static/ccache
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
 
-      - name: Cache 3rdparty builds
+      - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{github.workspace}}/build/3rdparty/bin
-            ${{github.workspace}}/build/3rdparty/usr
-            ${{github.workspace}}/build/3rdparty/lib
-            ${{github.workspace}}/build/3rdparty/include
-          key: ${{ runner.os }}-Debug-${{ hashFiles('submodule_info') }}
+          path: .ccache
+          key: ccache-linux-26.04-Debug-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-linux-26.04-Debug-
 
       - name: Configure CMake
         shell: bash
-        working-directory: ${{github.workspace}}/build
-        env:
-          CC: gcc-14
-          CXX: g++-14
-        run: cmake $GITHUB_WORKSPACE -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON -DENABLE_SSL=ON
+        working-directory: build
+        run: cmake $GITHUB_WORKSPACE -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON -DENABLE_SSL=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 
       - name: Build
-        working-directory: ${{github.workspace}}/build
+        working-directory: build
         shell: bash
-        run: cmake --build . --config $BUILD_TYPE
+        run: |
+          ccache -z
+          cmake --build . --config $BUILD_TYPE
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      # The schema, as docker-compose's MariaDB loads it.
+      - name: Load the schema
+        shell: bash
+        run: |
+          until mariadb -h db -uroot -posirose-ci -e "select 1" > /dev/null 2>&1; do sleep 1; done
+          mariadb -h db -uroot -posirose-ci osirose < schema/migrations/01-osirose.sql
 
       # ctest ran against zero registered tests for years, so a green run is
       # not evidence on its own -- fail the job if nothing was discovered.
       - name: Test
-        working-directory: ${{github.workspace}}/build
+        working-directory: build
         shell: bash
         run: |
           ctest -C $BUILD_TYPE -N | tail -1
           test "$(ctest -C $BUILD_TYPE -N | sed -n 's/^Total Tests: //p')" -gt 0
-          ctest -C $BUILD_TYPE --output-on-failure
+          ctest -C $BUILD_TYPE --output-on-failure --timeout 300
 
       - name: Prepare Release
-        working-directory: ${{github.workspace}}/build/bin
+        working-directory: build/bin
         shell: bash
-        run: tar --exclude='*.sym' --exclude='*.a' --exclude='./symbols' --exclude='./unity' -zcvf ${{github.workspace}}/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz *
+        run: tar --exclude='*.sym' --exclude='*.a' --exclude='symbols' --exclude='unity' --exclude='SmokeBot' -zcvf "$GITHUB_WORKSPACE"/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz *
 
       - name: Upload linux build
         uses: actions/upload-artifact@v5
         with:
           name: linux_debug_build
-          path: ${{github.workspace}}/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz
-  
+          path: ${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz
+
   linux_release:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
     runs-on: ubuntu-latest
+    container: ubuntu:26.04
     env:
       BUILD_TYPE: Release
+      DEBIAN_FRONTEND: noninteractive
     steps:
+    - name: Install build dependencies
+      run: |
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends ca-certificates build-essential cmake ninja-build git curl patch zstd \
+          libmariadb-dev mariadb-client libreadline-dev libsqlite3-dev libssl-dev libcurl4-openssl-dev zlib1g-dev \
+          libncurses-dev python3-pyparsing
+
+    - name: Install Rust
+      shell: bash
+      run: |
+        curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --no-modify-path
+        echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
     - uses: actions/checkout@v6
       with:
         submodules: recursive
-    - uses: seanmiddleditch/gha-setup-ninja@v3
     - name: Get processor arch
-      run: echo "PROCESSOR_ARCH=`uname -p`" >> $GITHUB_ENV
-
-    - name: Install MariaDB Client Library (Ubuntu/Debian)
       run: |
-        sudo apt-get update
-        sudo apt-get install -y libmariadb-dev mariadb-client libreadline-dev g++-14
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        echo "PROCESSOR_ARCH=`uname -p`" >> $GITHUB_ENV
 
     - name: Create Build Environment
-      run: cmake -E make_directory ${{github.workspace}}/build
+      run: cmake -E make_directory "$GITHUB_WORKSPACE"/build
 
-    - name: Get Submodule Info
-      id: get-submodule-info
-      run: git ls-tree -r HEAD:3rdparty > ${{github.workspace}}/submodule_info
+    # ccache, the release the client's CI images pin. A cache key is never
+    # overwritten, so each run saves its own and restores the newest earlier one.
+    - name: Install ccache
       shell: bash
+      run: |
+        curl -fsSL -o /tmp/ccache.tar.gz https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-linux-x86_64-musl-static.tar.gz
+        echo "e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0  /tmp/ccache.tar.gz" | sha256sum -c --quiet -
+        tar -xzf /tmp/ccache.tar.gz -C /usr/local/bin --strip-components=1 ccache-4.14.3-linux-x86_64-musl-static/ccache
+        echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
 
-    - name: Cache 3rdparty builds
+    - name: Cache ccache
       uses: actions/cache@v4
       with:
-        path: |
-          ${{github.workspace}}/build/3rdparty/bin
-          ${{github.workspace}}/build/3rdparty/usr
-          ${{github.workspace}}/build/3rdparty/lib
-          ${{github.workspace}}/build/3rdparty/include
-        key: ${{ runner.os }}-Release-${{ hashFiles('submodule_info') }}
+        path: .ccache
+        key: ccache-linux-26.04-Release-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ccache-linux-26.04-Release-
 
     - name: Configure CMake
       shell: bash
-      working-directory: ${{github.workspace}}/build
-      env:
-        CC: gcc-14
-        CXX: g++-14
-      run: cmake $GITHUB_WORKSPACE -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON
+      working-directory: build
+      run: cmake $GITHUB_WORKSPACE -GNinja -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 
     - name: Build
-      working-directory: ${{github.workspace}}/build
+      working-directory: build
       shell: bash
-      run: cmake --build . --config $BUILD_TYPE
+      run: |
+        ccache -z
+        cmake --build . --config $BUILD_TYPE
+
+    - name: ccache stats
+      if: always()
+      run: ccache -s
 
     # ctest ran against zero registered tests for years, so a green run is
     # not evidence on its own -- fail the job if nothing was discovered.
     - name: Test
-      working-directory: ${{github.workspace}}/build
+      working-directory: build
       shell: bash
       run: |
         ctest -C $BUILD_TYPE -N | tail -1
         test "$(ctest -C $BUILD_TYPE -N | sed -n 's/^Total Tests: //p')" -gt 0
-        ctest -C $BUILD_TYPE --output-on-failure
+        ctest -C $BUILD_TYPE --output-on-failure --timeout 300
 
     - name: Prepare Release
-      working-directory: ${{github.workspace}}/build/bin
+      working-directory: build/bin
       shell: bash
-      run: tar --exclude='*.sym' --exclude='*.a' --exclude='./symbols' --exclude='./unity' -zcvf ${{github.workspace}}/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz *
+      run: tar --exclude='*.sym' --exclude='*.a' --exclude='symbols' --exclude='unity' --exclude='SmokeBot' -zcvf "$GITHUB_WORKSPACE"/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz *
 
     - name: Upload linux build
       uses: actions/upload-artifact@v5
       with:
         name: linux_release_build
-        path: ${{github.workspace}}/${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz
+        path: ${{ runner.os }}-${{ env.PROCESSOR_ARCH }}-osirose.tar.gz
 
   windows_debug:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.event.pull_request.base.repo.full_name
@@ -184,39 +238,69 @@ jobs:
             Write-Host "Installation path not found, check version or installation logs."
           }
 
+      # Without quotes: cmd's echo kept them in the PATH entry, where Windows
+      # does not look for DLLs (the tests failed with 0xc0000135).
       - name: Set Environment Variables (Required for linking)
-        shell: cmd
+        shell: powershell
         run: |
-          echo "C:\Program Files\MariaDB\MariaDB Connector C 64-bit\lib" >> %GITHUB_PATH%
-          echo "MARIADB_CC_INSTALL_DIR=C:\Program Files\MariaDB\MariaDB Connector C 64-bit" >> %GITHUB_ENV%
+          "C:\Program Files\MariaDB\MariaDB Connector C 64-bit\lib" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MARIADB_CC_INSTALL_DIR=C:\Program Files\MariaDB\MariaDB Connector C 64-bit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # OpenSSL 3.5 (LTS) for the bank's argon2id: FireDaemon's build, pinned
+      # by version and checksum.
+      - name: Download OpenSSL
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "openssl-3.5.6.zip"
+          Invoke-WebRequest -Uri "https://download.firedaemon.com/FireDaemon-OpenSSL/openssl-3.5.6.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "31DE50C939A40564961988D20383AFF7C5086E0BDF5449569C5D5C0D8DB30B5C") { throw "openssl-3.5.6.zip: checksum mismatch" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\openssl"
+          "OPENSSL_ROOT_DIR=$env:RUNNER_TEMP\openssl\x64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$env:RUNNER_TEMP\openssl\x64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
 
-      - name: Get Submodule Info
-        id: get-submodule-info
-        run: git ls-tree -r HEAD:3rdparty > ${{github.workspace}}/submodule_info
+      # ccache, the release the client's CI images pin. A cache key is never
+      # overwritten, so each run saves its own and restores the newest earlier one.
+      - name: Install ccache
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "ccache-4.14.3.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "C845C3D65BE81954C75659145A522A793A27586BF940C5DCFE18AF33FA1A67DD") { throw "ccache-4.14.3.zip: checksum mismatch" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\ccache-4.14.3-windows-x86_64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CCACHE_DIR=$env:GITHUB_WORKSPACE\.ccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Cache 3rdparty builds
+      - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{github.workspace}}/build/3rdparty/bin
-            ${{github.workspace}}/build/3rdparty/lib
-            ${{github.workspace}}/build/3rdparty/include
-          key: ${{ runner.os }}-${{env.BUILD_TYPE}}-${{ hashFiles('submodule_info') }}
+          path: .ccache
+          key: ccache-windows-${{ env.BUILD_TYPE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-${{ env.BUILD_TYPE }}-
 
+      # ccache cannot cache /Zi's shared .pdb; /Z7 keeps the debug info in each
+      # object, and the linker still writes the servers' .pdb files from it.
       - name: Configure CMake
         working-directory: ${{github.workspace}}/build
-        run: cmake ${{github.workspace}} -GNinja -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF
+        run: cmake ${{github.workspace}} -GNinja -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
 
       - name: Build
         working-directory: ${{github.workspace}}/build
-        run: cmake --build . --config ${{env.BUILD_TYPE}}
+        run: |
+          ccache -z
+          cmake --build . --config ${{env.BUILD_TYPE}}
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
 
       - name: Test
         working-directory: ${{github.workspace}}/build
-        run: ctest -C ${{env.BUILD_TYPE}}
+        run: |
+          ctest -C ${{env.BUILD_TYPE}} -N | Select-Object -Last 1
+          ctest -C ${{env.BUILD_TYPE}} --output-on-failure --timeout 300
 
       - name: Prepare Release
         working-directory: ${{github.workspace}}/build/bin
@@ -275,39 +359,67 @@ jobs:
             Write-Host "Installation path not found, check version or installation logs."
           }
 
+      # Without quotes: cmd's echo kept them in the PATH entry, where Windows
+      # does not look for DLLs (the tests failed with 0xc0000135).
       - name: Set Environment Variables (Required for linking)
-        shell: cmd
+        shell: powershell
         run: |
-          echo "C:\Program Files\MariaDB\MariaDB Connector C 64-bit\lib" >> %GITHUB_PATH%
-          echo "MARIADB_CC_INSTALL_DIR=C:\Program Files\MariaDB\MariaDB Connector C 64-bit" >> %GITHUB_ENV%
+          "C:\Program Files\MariaDB\MariaDB Connector C 64-bit\lib" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "MARIADB_CC_INSTALL_DIR=C:\Program Files\MariaDB\MariaDB Connector C 64-bit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # OpenSSL 3.5 (LTS) for the bank's argon2id: FireDaemon's build, pinned
+      # by version and checksum.
+      - name: Download OpenSSL
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "openssl-3.5.6.zip"
+          Invoke-WebRequest -Uri "https://download.firedaemon.com/FireDaemon-OpenSSL/openssl-3.5.6.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "31DE50C939A40564961988D20383AFF7C5086E0BDF5449569C5D5C0D8DB30B5C") { throw "openssl-3.5.6.zip: checksum mismatch" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\openssl"
+          "OPENSSL_ROOT_DIR=$env:RUNNER_TEMP\openssl\x64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$env:RUNNER_TEMP\openssl\x64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Create Build Environment
         run: cmake -E make_directory ${{github.workspace}}/build
 
-      - name: Get Submodule Info
-        id: get-submodule-info
-        run: git ls-tree -r HEAD:3rdparty > ${{github.workspace}}/submodule_info
+      # ccache, the release the client's CI images pin. A cache key is never
+      # overwritten, so each run saves its own and restores the newest earlier one.
+      - name: Install ccache
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "ccache-4.14.3.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v4.14.3/ccache-4.14.3-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "C845C3D65BE81954C75659145A522A793A27586BF940C5DCFE18AF33FA1A67DD") { throw "ccache-4.14.3.zip: checksum mismatch" }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\ccache-4.14.3-windows-x86_64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CCACHE_DIR=$env:GITHUB_WORKSPACE\.ccache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Cache 3rdparty builds
+      - name: Cache ccache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{github.workspace}}/build/3rdparty/bin
-            ${{github.workspace}}/build/3rdparty/lib
-            ${{github.workspace}}/build/3rdparty/include
-          key: ${{ runner.os }}-${{env.BUILD_TYPE}}-${{ hashFiles('submodule_info') }}
+          path: .ccache
+          key: ccache-windows-${{ env.BUILD_TYPE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-windows-${{ env.BUILD_TYPE }}-
 
       - name: Configure CMake
         working-directory: ${{github.workspace}}/build
-        run: cmake ${{github.workspace}} -GNinja -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF
+        run: cmake ${{github.workspace}} -GNinja -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DWITH_CRASH_REPORTS=OFF -DWITH_COVERAGE_REPORTS=OFF -DBUILD_TESTS=ON -DWITH_GTEST=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
 
       - name: Build
         working-directory: ${{github.workspace}}/build
-        run: cmake --build . --config ${{env.BUILD_TYPE}}
+        run: |
+          ccache -z
+          cmake --build . --config ${{env.BUILD_TYPE}}
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
 
       - name: Test
         working-directory: ${{github.workspace}}/build
-        run: ctest -C ${{env.BUILD_TYPE}}
+        run: |
+          ctest -C ${{env.BUILD_TYPE}} -N | Select-Object -Last 1
+          ctest -C ${{env.BUILD_TYPE}} --output-on-failure --timeout 300
 
       - name: Prepare Release
         working-directory: ${{github.workspace}}/build/bin

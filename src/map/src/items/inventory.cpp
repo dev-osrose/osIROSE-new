@@ -1,4 +1,8 @@
 #include "items/inventory.h"
+#include "items/loot.h"
+#include "components/field_item.h"
+#include "items/slots.h"
+#include "combat/battle_stats.h"
 #include "entity_system.h"
 #include "dataconsts.h"
 #include "random.h"
@@ -11,6 +15,7 @@
 #include "components/position.h"
 #include "components/owner.h"
 #include "itemdb.h"
+#include "combat/speed.h"
 
 #include "srv_equip_item.h"
 #include "srv_equip_item_ride.h"
@@ -169,7 +174,10 @@ ReturnValue Items::add_item(EntitySystem& entitySystem, Entity entity, Entity it
 
 Entity Items::remove_item(EntitySystem& entitySystem, Entity entity, size_t pos, uint32_t quantity) {
     auto& inv = entitySystem.get_component<Component::Inventory>(entity);
-    Entity item = inv.items[pos];
+    Entity item = item_in_slot(inv, pos);
+    if (item == entt::null) {
+        return entt::null;
+    }
     auto& i = entitySystem.get_component<Component::Item>(item);
     const auto& it = entitySystem.get_component<ItemDef>(item);
     if (i.count < quantity) {
@@ -224,6 +232,9 @@ ReturnValue Items::equip_item(EntitySystem& entitySystem, Entity entity, size_t 
 
     const Entity equipped = inv.items[to];
     const Entity to_equip = inv.items[from];
+    if (to_equip == entt::null) {
+        return ReturnValue::WRONG_INDEX;
+    }
     const auto& item = entitySystem.get_component<RoseCommon::ItemDef>(to_equip);
     if (item.type == ItemType::ITEM_WEAPON_R && (is_two_handed(item.subtype) == true) && (inv.items[EquippedPosition::WEAPON_L] != entt::null))
     {
@@ -250,6 +261,7 @@ ReturnValue Items::equip_item(EntitySystem& entitySystem, Entity entity, size_t 
         }
     }
     swap_item(entitySystem, entity, from, to);
+    Battle::refresh(entitySystem.registry(), entity);
     const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
     {
         switch (item.type) {
@@ -262,8 +274,9 @@ ReturnValue Items::equip_item(EntitySystem& entitySystem, Entity entity, size_t 
             }
             default:
             {
-                const auto packet = RoseCommon::Packet::SrvEquipItem::create(basicInfo.id, to,
+                auto packet = RoseCommon::Packet::SrvEquipItem::create(basicInfo.id, to,
                     entitySystem.item_to_equipped<RoseCommon::Packet::SrvEquipItem>(inv.items[to]));
+                packet.set_move_speed(static_cast<int16_t>(Battle::base_run_speed(entitySystem.registry(), entity)));
                 entitySystem.send_map(packet);
             }
         }
@@ -280,66 +293,29 @@ ReturnValue Items::equip_item(EntitySystem& entitySystem, Entity entity, size_t 
     return ReturnValue::OK;
 }
 
-void enhance_gemming(EntitySystem & entitySystem, Entity entity, const RoseCommon::Packet::CliCraftEnhanceReq::CraftEnhancementData data) {
-    auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-    const auto& inv = entitySystem.get_component<Component::Inventory>(entity);
-    auto& gem = entitySystem.get_component<Component::Item>(inv.items[data.get_gem_source()]);
-    const auto& gemDef = entitySystem.get_component<RoseCommon::ItemDef>(inv.items[data.get_gem_source()]);
-    auto& item = entitySystem.get_component<Component::Item>(inv.items[data.get_gem_target()]);
-    auto result_packet = RoseCommon::Packet::SrvCraftEnhanceReply::create(RoseCommon::Packet::SrvCraftEnhanceReply::CraftEnhancementResult::GEM_SUCCESS);
-    if(item.hasSocket) {
-        if (item.gemOpt == 0) {
-            if (gem.count > 0 && gemDef.type == ItemType::ITEM_ETC_GEM) {
-                // TODO: Success rate random :>
-                remove_item(entitySystem, entity, data.get_gem_source(), 1);
-                item.gemOpt = gemDef.id;
-                result_packet.set_result(RoseCommon::Packet::SrvCraftEnhanceReply::CraftEnhancementResult::GEM_SUCCESS);
-
-                RoseCommon::Packet::SrvCraftEnhanceReply::IndexAndItem index;
-                index.set_index(data.get_gem_target());
-                index.set_item(entitySystem.item_to_item<RoseCommon::Packet::SrvCraftEnhanceReply>(inv.items[data.get_gem_target()]));
-                result_packet.add_items(index);
-                index.set_index(data.get_gem_source());
-                index.set_item(entitySystem.item_to_item<RoseCommon::Packet::SrvCraftEnhanceReply>(inv.items[data.get_gem_source()]));
-                result_packet.add_items(index);
-                entitySystem.send_to(entity, result_packet);
-            } else {
-                logger->warn("[Packet Injection] No gem/Not a gem");
-            }
-        } else {
-            result_packet.set_result(RoseCommon::Packet::SrvCraftEnhanceReply::CraftEnhancementResult::GEM_SOCKET_FULL);
-            logger->warn("[Packet Injection] Socket is full");
-        }
-    } else {
-        result_packet.set_result(RoseCommon::Packet::SrvCraftEnhanceReply::CraftEnhancementResult::GEM_NO_SOCKET);
-        logger->warn("[Packet Injection] No socket");
-    }      
-    entitySystem.send_to(entity, result_packet);
-}
-
-
 ReturnValue Items::unequip_item(EntitySystem& entitySystem, Entity entity, size_t from) {
     const auto& inv = entitySystem.get_component<Component::Inventory>(entity);
-    const size_t to = get_first_available_spot(entitySystem, entity, inv.items[from]);
+    if (from < decltype(inv.getEquipped())::offset() || (from >= decltype(inv.getEquipped())::size() && from < RidingItem::BODY) || from >= MAX_ITEMS) {
+        return ReturnValue::WRONG_INDEX;
+    }
+    const Entity equipped = inv.items[from];
+    if (equipped == entt::null) {
+        return ReturnValue::WRONG_INDEX;  // nothing there to take off
+    }
 
+    const size_t to = get_first_available_spot(entitySystem, entity, equipped);
     if (to == 0) {
         return ReturnValue::NO_SPACE;
     }
 
-    if (from < decltype(inv.getEquipped())::offset() || (from >= decltype(inv.getEquipped())::size() && from < RidingItem::BODY) || from >= MAX_ITEMS) {
-        return ReturnValue::WRONG_INDEX;
-    }
-
-    const Entity equipped = inv.items[from];
-    if (equipped != entt::null) {
-        const auto& lua = entitySystem.get_component<Component::ItemLua>(equipped);
-        if (const auto tmp = lua.api.lock(); tmp) {
-            if (!tmp->on_unequip(entity)) {
-                //return ReturnValue::REQUIREMENTS_NOT_MET;
-            }
+    const auto& lua = entitySystem.get_component<Component::ItemLua>(equipped);
+    if (const auto tmp = lua.api.lock(); tmp) {
+        if (!tmp->on_unequip(entity)) {
+            //return ReturnValue::REQUIREMENTS_NOT_MET;
         }
     }
     swap_item(entitySystem, entity, from, to);
+    Battle::refresh(entitySystem.registry(), entity);
     const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(entity);
     const auto& item = entitySystem.get_component<RoseCommon::ItemDef>(equipped);
     {
@@ -352,7 +328,8 @@ ReturnValue Items::unequip_item(EntitySystem& entitySystem, Entity entity, size_
             }
             default:
             {
-                const auto packet = RoseCommon::Packet::SrvEquipItem::create(basicInfo.id, from, {});
+                auto packet = RoseCommon::Packet::SrvEquipItem::create(basicInfo.id, from, {});
+                packet.set_move_speed(static_cast<int16_t>(Battle::base_run_speed(entitySystem.registry(), entity)));
                 entitySystem.send_nearby(entity, packet);
             }
         }
@@ -370,63 +347,14 @@ ReturnValue Items::unequip_item(EntitySystem& entitySystem, Entity entity, size_
     return ReturnValue::OK;
 }
 
-void Items::drop_item(EntitySystem& entitySystem, Entity item, float x, float y, Entity owner) {
-    Component::BasicInfo bi;
+void Items::drop_item(EntitySystem& entitySystem, Entity item, float x, float y) {
+    // Anyone's at once, gone after a minute and a half; shown to those in view.
+    Component::BasicInfo bi{};
     bi.id = entitySystem.get_free_id();
-    if (owner != entt::null) {
-        const auto& basicInfo = entitySystem.get_component<Component::BasicInfo>(owner);
-        bi.teamId = basicInfo.teamId;
-        auto& Cowner = entitySystem.add_component<Component::Owner>(item);
-        Cowner.owner = owner;
-    } else {
-        bi.teamId = bi.id;
-    }
     entitySystem.add_component(item, std::move(bi));
-
+    const auto now = Clock::now();
+    entitySystem.registry().emplace_or_replace<Component::FieldItem>(item, entt::null, now, now + lies_for);
     entitySystem.update_position(item, x, y);
-
-    entitySystem.add_timer(1min, [item](EntitySystem& entitySystem) {
-        if (!entitySystem.is_valid(item)) {
-            return;
-        }
-        if (entitySystem.has_component<Component::Owner>(item)) {
-            entitySystem.remove_component<Component::Owner>(item);
-            auto& basic = entitySystem.get_component<Component::BasicInfo>(item);
-            basic.teamId = basic.id;
-        }
-    });
-
-    entitySystem.add_timer(2min, [item](EntitySystem& entitySystem) {
-        if (!entitySystem.is_valid(item)) {
-            return;
-        }
-        if (entitySystem.has_component<Component::Position>(item)) {
-            entitySystem.delete_entity(item);
-        }
-    });
-}
-
-void Items::pickup_item(EntitySystem& entitySystem, Entity entity, Entity item) {
-    const float x = entitySystem.get_component<Component::Position>(item).x;
-    const float y = entitySystem.get_component<Component::Position>(item).y;
-    const auto* owner = entitySystem.try_get_component<Component::Owner>(item);
-    if (owner && owner->owner != entity) {
-        return;
-    }
-    entitySystem.remove_component<Component::Position>(item);
-    entitySystem.remove_component<Component::BasicInfo>(item);
-    entitySystem.remove_component<Component::Owner>(item);
-    if(entitySystem.has_component<Component::Item>(item)) {
-        const auto& i = entitySystem.get_component<Component::Item>(item);
-        if(i.is_zuly == true) {
-            Items::add_zuly(entitySystem, entity, i.count);
-            entitySystem.delete_entity(item);
-        }
-        else if (Items::add_item(entitySystem, entity, item) != ReturnValue::OK) {
-            const Entity o = owner ? owner->owner : entt::null;
-            Items::drop_item(entitySystem, item, x, y, o);
-        }
-    }
 }
 
 bool Items::add_zuly(EntitySystem& entitySystem, Entity entity, int64_t zuly) {
@@ -444,39 +372,14 @@ bool Items::add_zuly(EntitySystem& entitySystem, Entity entity, int64_t zuly) {
     return true;
 }
 
-void Items::equip_item_ride_packet(EntitySystem& entitySystem, Entity entity, const RoseCommon::Packet::CliEquipItemRide& packet) {
-    auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-    const auto from = packet.get_index();
-    const auto to = packet.get_slot() + RoseCommon::RidingItem::BODY;
-    const auto res = from == 0 ?
-        unequip_item(entitySystem, entity, to):
-        equip_item(entitySystem, entity, from, to);
-    (void) res;
-
-}
-
-void Items::craft_enhance_packet(EntitySystem& entitySystem, Entity entity, const RoseCommon::Packet::CliCraftEnhanceReq& packet) {
-    auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
-    RoseCommon::Packet::CliCraftEnhanceReq::CraftEnhancementType type;
-    type = packet.get_enhancement();
-    switch (type) {
-        case RoseCommon::Packet::CliCraftEnhanceReq::CraftEnhancementType::GEM:
-            enhance_gemming(entitySystem, entity, packet.get_data());
-    }
-
-}
-
-
 void Items::equip_item_packet(EntitySystem& entitySystem, Entity entity, const RoseCommon::Packet::CliEquipItem& packet) {
     auto logger = Core::CLog::GetLogger(Core::log_type::GENERAL).lock();
     logger->trace("equip_item_packet()");
     logger->trace("from {} to {}", packet.get_slotFrom(), packet.get_slotTo());
     const auto from = packet.get_slotFrom();
     const auto to = packet.get_slotTo();
-    const auto res = from == 0 ? // we want to unequip something, 0 being a "fake" no-item flag
-        unequip_item(entitySystem, entity, to):
-        equip_item(entitySystem, entity, from, to);
-    (void) res;
+    // 0 is no item: taking off what is worn there.
+    from == 0 ? take_off(entitySystem, entity, to) : wear(entitySystem, entity, to, from);
 }
 
 void Items::drop_item_packet(EntitySystem& entitySystem, Entity entity, const RoseCommon::Packet::CliDropItem& packet) {
@@ -487,7 +390,7 @@ void Items::drop_item_packet(EntitySystem& entitySystem, Entity entity, const Ro
     const auto quantity = packet.get_quantity();
     const auto& inv = entitySystem.get_component<Component::Inventory>(entity);
 
-    if (index > inv.items.size()) {
+    if (index != 0 && item_in_slot(inv, index) == entt::null) {
         logger->warn("wrong index {} for item drop, client {}", index, entity);
         return;
     }
@@ -500,8 +403,11 @@ void Items::drop_item_packet(EntitySystem& entitySystem, Entity entity, const Ro
         }
     } else {
         item = remove_item(entitySystem, entity, index, quantity);
+        if (item == entt::null) {
+            return; // asked for more than the stack holds
+        }
     }
     const auto& pos = entitySystem.get_component<Component::Position>(entity);
     const auto [x, y] = Core::Random::getInstance().random_in_circle(pos.x, pos.y, DROP_RANGE);
-    drop_item(entitySystem, item, x, y, entity);
+    drop_item(entitySystem, item, x, y);
 }

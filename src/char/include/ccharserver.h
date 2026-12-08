@@ -30,7 +30,11 @@
 #include "crosepacket.h"
 #include "packet_dispatcher.h"
 #include "user.h"
-#include "party.h"
+#include "chatrooms.h"
+#include "clans.h"
+#include "messenger.h"
+#include "parties.h"
+#include "starting_stats.h"
 
 class CCharISC;
 
@@ -54,9 +58,9 @@ class CCharServer : public RoseCommon::CRoseServer {
   void transfer(RoseCommon::Packet::IscTransfer&& P);
   void transfer_char(RoseCommon::Packet::IscTransferChar&& P);
   void send_map(uint16_t map, const RoseCommon::CRosePacket& packet);
-  void send_char(uint32_t character, RoseCommon::CRosePacket&& packet);
-  void send_char(const User& user, RoseCommon::CRosePacket&& packet);
-  void send_char(const std::string& character, RoseCommon::CRosePacket&& packet);
+  void send_char(uint32_t character, const RoseCommon::CRosePacket& packet);
+  void send_char(const User& user, const RoseCommon::CRosePacket& packet);
+  void send_char(const std::string& character, const RoseCommon::CRosePacket& packet);
 
   std::optional<const User*const> get_user(const std::string& name) const;
   std::optional<const User*const> get_user(uint32_t charId) const;
@@ -67,8 +71,29 @@ class CCharServer : public RoseCommon::CRoseServer {
   void load_user(std::weak_ptr<CCharClient> socket, uint32_t id);
   void unload_user(uint32_t id);
  
-  std::shared_ptr<Party> create_party(User& user);
-  void add_user_to_party(User& user, std::shared_ptr<Party> party);
+  // The parties, and sending what they say to the characters it is for.
+  Parties::Core& parties() { return parties_; }
+  void send(const Parties::Out& out);
+  // The friends lists; what they say goes on the characters' world server
+  // connections, what the database is to do is done (a list loaded is shown).
+  Messenger::Core& messenger() { return messenger_; }
+  void send(Messenger::Out&& out);
+  // The clans; what they say goes on the world server connections, what
+  // others are to see to the members' maps (ISC_CLAN).
+  Clans::Core& clans() { return clans_; }
+  void send(Clans::Out&& out);
+  // The chat rooms; what they say goes on the world server connections.
+  Chatrooms::Core& chatrooms() { return chatrooms_; }
+  void send(const Chatrooms::Out& out);
+  // To a character's client on its world server connection.
+  void send_world(uint32_t charId, const RoseCommon::CRosePacket& packet);
+  // A packet a client sent on this (world) connection, for the dispatchers.
+  bool dispatch_client(uint32_t charId, std::unique_ptr<RoseCommon::CRosePacket>&& packet);
+
+  // The races' starting stats (init_avatar.json), set before clients come;
+  // a race without a row starts with the table's defaults.
+  void set_starting_stats(CharacterDb::StartingTable table) { starting_ = std::move(table); }
+  const CharacterDb::StartingTable& starting_stats() const { return starting_; }
 
  protected:
   virtual void OnAccepted(std::unique_ptr<Core::INetwork> _sock) override;
@@ -86,7 +111,11 @@ class CCharServer : public RoseCommon::CRoseServer {
   std::recursive_mutex access;
 
   std::unordered_map<uint32_t, User> users;
-  PartyManager partys;
+  Parties::Core parties_;
+  Messenger::Core messenger_;
+  Clans::Core clans_;
+  Chatrooms::Core chatrooms_;
+  CharacterDb::StartingTable starting_;
 
   template <typename T>
   void register_dispatcher(std::function<void(const T&, CCharServer&, User&)>&& func) {

@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "croseclient.h"
+#include "session_refresh.h"
 
 #include "cli_create_char_req.h"
 #include "cli_delete_char_req.h"
@@ -36,10 +37,20 @@ class CCharClient : public RoseCommon::CRoseClient, public std::enable_shared_fr
 
   void send_packet(const RoseCommon::CRosePacket& packet) { CRoseClient::send(packet); } 
 
+  // In the world the game client sends nothing on this connection (its
+  // PAKCS_ALIVE goes to the map server), so only a client that has not logged
+  // in yet times out for being quiet; the original world server never closed
+  // a quiet in-game client either.
+  [[nodiscard]] bool idle_timeout_applies() const override { return idle_timeout_in(loginState_); }
+  // Keeps the session of a logged-in link fresh.
+  void tick() override;
+
  protected:
   virtual bool handlePacket(uint8_t* _buffer) override;
 
-  bool joinServerReply(RoseCommon::Packet::CliJoinServerReq&& P);
+  // A session from the login server joins, by its account's password or
+  // login token (`token`).
+  bool joinServer(uint32_t sessionID, const std::string& secret, bool token);
   bool sendCharListReply();
   bool sendCharCreateReply(RoseCommon::Packet::CliCreateCharReq&& P);
   bool sendCharDeleteReply(RoseCommon::Packet::CliDeleteCharReq&& P);
@@ -56,6 +67,8 @@ class CCharClient : public RoseCommon::CRoseClient, public std::enable_shared_fr
     TRANSFERING,
   };
 
+  static constexpr bool idle_timeout_in(eSTATE state) { return state == eSTATE::DEFAULT; }
+
   uint16_t accessRights_;
   eSTATE loginState_;
   uint32_t sessionId_;
@@ -63,6 +76,7 @@ class CCharClient : public RoseCommon::CRoseClient, public std::enable_shared_fr
   uint32_t channelId_;
   uint32_t charId_;
 
+  Core::SessionRefresh session_refresh_;
   std::vector<uint32_t> characterRealId_;
   CCharServer *server_;
 };

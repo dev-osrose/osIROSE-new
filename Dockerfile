@@ -30,6 +30,8 @@ WORKDIR /app
 FROM base AS builder
 
 ARG BUILD_TYPE=Release
+# Parallel compile jobs; empty for one per CPU.
+ARG BUILD_JOBS=
 
 COPY . .
 
@@ -38,7 +40,7 @@ RUN cmake -B build -G Ninja \
     -DENABLE_SSL:BOOL=ON \
     -DWITH_CRASH_REPORTS:BOOL=ON
 
-RUN cmake --build build
+RUN cmake --build build ${BUILD_JOBS:+-j$BUILD_JOBS}
 
 # -------- runtime --------
 FROM ubuntu:26.04 AS runtime

@@ -27,7 +27,8 @@ class CMapISC;
 
 class CMapServer : public RoseCommon::CRoseServer {
  public:
-  CMapServer(bool _isc = false, int16_t mapidx = -1, CMapServer* iscServer = nullptr, CMapISC* isc_client_ = nullptr);
+  CMapServer(bool _isc = false, int16_t mapidx = -1, CMapServer* iscServer = nullptr, CMapISC* isc_client_ = nullptr,
+             std::shared_ptr<const GameData> data = nullptr);
   virtual ~CMapServer();
 
   int16_t GetMapIDX() const { return map_idx_; }
